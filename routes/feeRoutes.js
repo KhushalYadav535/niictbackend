@@ -5,6 +5,7 @@ const Course = require('../models/Course');
 const CourseFeePlan = require('../models/CourseFeePlan');
 const StudentFee = require('../models/StudentFee');
 const FeeReceipt = require('../models/FeeReceipt');
+const FeeInvoice = require('../models/FeeInvoice');
 const Admission = require('../models/Admission');
 const Counter = require('../models/Counter');
 
@@ -303,10 +304,11 @@ async function applyPaymentAndCreateReceipt(studentFee, payload) {
         amount,
         discount
       });
-    } else if (category === 'other') {
+    } else if (['exam', 'lab', 'certificate', 'other'].includes(category)) {
       receiptItems.push({
-        category: 'other',
+        category,
         label: rawItem.label || 'Exam / Certificate / Other Fee',
+        monthLabel: rawItem.monthLabel || '',
         amount,
         discount
       });
@@ -740,6 +742,13 @@ router.post('/students', async (req, res) => {
       batchTiming = '',
       admissionDate,
       durationMonths,
+      dateOfBirth = null,
+      religion = '',
+      sex = '',
+      aadhaarNumber = '',
+      education = '',
+      centerName = 'NIICT Janghai',
+      photo = '',
       admissionFeeTotal,
       admissionFeeDiscount = 0,
       bookFeeTotal,
@@ -782,6 +791,13 @@ router.post('/students', async (req, res) => {
       session: session.trim() || '2026-2027',
       batchTiming: batchTiming.trim(),
       admissionDate: admDateObj,
+      dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : null,
+      religion: (religion || '').trim(),
+      sex: (sex || '').trim(),
+      aadhaarNumber: (aadhaarNumber || '').trim(),
+      education: (education || '').trim(),
+      centerName: (centerName || 'NIICT Janghai').trim(),
+      photo: photo || '',
       durationMonths: months,
       admissionFee: {
         total: admFeeAmt,
@@ -830,6 +846,13 @@ router.put('/students/:id', async (req, res) => {
       address,
       batchTiming,
       session,
+      dateOfBirth,
+      religion,
+      sex,
+      aadhaarNumber,
+      education,
+      centerName,
+      photo,
       remarks,
       admissionFeeTotal,
       admissionFeeDiscount,
@@ -847,6 +870,13 @@ router.put('/students/:id', async (req, res) => {
     if (address !== undefined) studentFee.address = address.trim();
     if (batchTiming !== undefined) studentFee.batchTiming = batchTiming.trim();
     if (session !== undefined) studentFee.session = session.trim();
+    if (dateOfBirth !== undefined) studentFee.dateOfBirth = dateOfBirth ? new Date(dateOfBirth) : null;
+    if (religion !== undefined) studentFee.religion = (religion || '').trim();
+    if (sex !== undefined) studentFee.sex = (sex || '').trim();
+    if (aadhaarNumber !== undefined) studentFee.aadhaarNumber = (aadhaarNumber || '').trim();
+    if (education !== undefined) studentFee.education = (education || '').trim();
+    if (centerName !== undefined) studentFee.centerName = (centerName || '').trim();
+    if (photo !== undefined) studentFee.photo = photo || '';
     if (remarks !== undefined) studentFee.remarks = remarks;
 
     if (admissionFeeTotal !== undefined) {
@@ -1077,7 +1107,11 @@ router.post('/receipts/:id/cancel', async (req, res) => {
           studentFee.bookFee.discount = Math.max(0, studentFee.bookFee.discount - disc);
           if (studentFee.bookFee.paid === 0) studentFee.bookFee.paidDate = null;
         } else if (item.category === 'monthly') {
-          const inst = (studentFee.monthlyInstallments || []).find((m) => m.monthIndex === item.monthIndex);
+          const inst = (studentFee.monthlyInstallments || []).find(
+            (m) =>
+              (item.monthIndex && m.monthIndex === item.monthIndex) ||
+              (item.monthLabel && (m.monthLabel || '').toLowerCase() === item.monthLabel.toLowerCase())
+          );
           if (inst) {
             inst.paidAmount = Math.max(0, inst.paidAmount - amt);
             inst.discount = Math.max(0, inst.discount - disc);
@@ -1088,10 +1122,688 @@ router.post('/receipts/:id/cancel', async (req, res) => {
       await studentFee.save();
     }
 
+    if (receipt.invoiceId) {
+      const inv = await FeeInvoice.findById(receipt.invoiceId);
+      if (inv && inv.status !== 'cancelled') {
+        inv.payments = (inv.payments || []).filter((p) => String(p.receiptId) !== String(receipt._id));
+        await inv.save();
+      }
+    }
+
     res.json({ receipt, studentFee });
   } catch (err) {
     console.error('Cancel receipt error:', err);
     res.status(500).json({ message: 'Failed to cancel receipt', error: err.message });
+  }
+});
+
+// =========================================================
+// 7. STRUCTURED INVOICES (BILLING, COLLECT, BATCH GENERATE)
+// =========================================================
+async function generateInvoiceNumber() {
+  const counterId = 'fee_invoice_seq';
+  const year = new Date().getFullYear();
+  for (let i = 0; i < 15; i++) {
+    const counter = await Counter.findOneAndUpdate(
+      { _id: counterId },
+      { $inc: { seq: 1 } },
+      { new: true, upsert: true }
+    );
+    const candidate = `${year}-NIICT-${String(counter.seq).padStart(5, '0')}`;
+    const exists = await FeeInvoice.findOne({ invoiceNumber: candidate });
+    if (!exists) return candidate;
+  }
+  throw new Error('Could not generate unique invoice number');
+}
+
+function normalizeInvoiceItems(rawItems = [], fallbackMonth = '') {
+  const clean = [];
+  for (const raw of rawItems) {
+    if (!raw) continue;
+    const category = ['admission', 'book', 'monthly', 'exam', 'lab', 'certificate', 'other'].includes(raw.category)
+      ? raw.category
+      : 'other';
+    const label = (raw.label || '').trim();
+    const amount = Math.max(0, Number(raw.amount) || 0);
+    const discount = Math.min(amount, Math.max(0, Number(raw.discount) || 0));
+    const monthLabel = (raw.monthLabel !== undefined ? String(raw.monthLabel) : fallbackMonth).trim();
+    if (!label || amount <= 0) continue;
+    clean.push({ category, label, monthLabel, amount, discount });
+  }
+  return clean;
+}
+
+async function applyInvoicePayment({
+  invoice,
+  amount,
+  paymentMode = 'Cash',
+  transactionRef = '',
+  paymentDate,
+  collectedBy = 'Admin Office',
+  remarks = '',
+  markBooksIssued = false
+}) {
+  const payAmt = Math.max(0, Number(amount) || 0);
+  if (payAmt <= 0) {
+    throw { status: 400, message: 'Payment amount must be greater than 0' };
+  }
+  if (payAmt > invoice.balanceAmount) {
+    throw { status: 400, message: `Payment ₹${payAmt} exceeds pending balance ₹${invoice.balanceAmount}` };
+  }
+
+  const payDateObj = paymentDate ? new Date(paymentDate) : new Date();
+  const validPayDate = isNaN(payDateObj.getTime()) ? new Date() : payDateObj;
+
+  const studentFee = await StudentFee.findById(invoice.studentFeeId);
+  const isSingleFullPayment = invoice.paidAmount === 0 && payAmt >= invoice.totalAmount;
+
+  let receiptItems = [];
+  let receiptDiscount = 0;
+
+  if (isSingleFullPayment) {
+    receiptItems = (invoice.items || []).map((it) => ({
+      category: it.category,
+      label: it.label,
+      monthLabel: it.monthLabel || invoice.billingMonth || '',
+      amount: Math.max(0, (Number(it.amount) || 0) - (Number(it.discount) || 0)),
+      discount: Number(it.discount) || 0
+    }));
+    receiptDiscount = Number(invoice.discount) || 0;
+  } else {
+    const willSettle = payAmt >= invoice.balanceAmount;
+    const primaryCat = invoice.items[0]?.category || 'other';
+    const joinedLabels = (invoice.items || []).map((it) => it.label).join(' + ');
+    receiptItems = [
+      {
+        category: primaryCat,
+        label: `${joinedLabels} (${willSettle ? 'Final Settlement' : 'Installment Payment'})`,
+        monthLabel: invoice.billingMonth || invoice.items[0]?.monthLabel || '',
+        amount: payAmt,
+        discount: 0
+      }
+    ];
+  }
+
+  // Sync summary fields onto StudentFee cleanly
+  if (studentFee) {
+    for (const it of isSingleFullPayment ? invoice.items : receiptItems) {
+      const amt = isSingleFullPayment ? Math.max(0, (Number(it.amount) || 0) - (Number(it.discount) || 0)) : Number(it.amount) || 0;
+      const disc = Number(it.discount) || 0;
+      if (it.category === 'admission') {
+        studentFee.admissionFee.paid += amt;
+        studentFee.admissionFee.discount += disc;
+        if (studentFee.admissionFee.paid + studentFee.admissionFee.discount > studentFee.admissionFee.total) {
+          studentFee.admissionFee.total = studentFee.admissionFee.paid + studentFee.admissionFee.discount;
+        }
+        studentFee.admissionFee.paidDate = validPayDate;
+      } else if (it.category === 'book') {
+        studentFee.bookFee.paid += amt;
+        studentFee.bookFee.discount += disc;
+        if (studentFee.bookFee.paid + studentFee.bookFee.discount > studentFee.bookFee.total) {
+          studentFee.bookFee.total = studentFee.bookFee.paid + studentFee.bookFee.discount;
+        }
+        studentFee.bookFee.paidDate = validPayDate;
+        if (markBooksIssued) {
+          studentFee.bookFee.booksIssued = true;
+          studentFee.bookFee.booksIssuedDate = validPayDate;
+        }
+      } else if (it.category === 'monthly') {
+        const mLbl = (it.monthLabel || invoice.billingMonth || `${MONTH_NAMES[validPayDate.getMonth()]} ${validPayDate.getFullYear()}`).trim();
+        let inst = (studentFee.monthlyInstallments || []).find(
+          (m) => (m.monthLabel || '').toLowerCase() === mLbl.toLowerCase()
+        );
+        if (!inst) {
+          const nextIdx = (studentFee.monthlyInstallments || []).reduce((mx, m) => Math.max(mx, m.monthIndex || 0), 0) + 1;
+          studentFee.monthlyInstallments.push({
+            monthIndex: nextIdx,
+            monthLabel: mLbl,
+            dueDate: invoice.dueDate || validPayDate,
+            dueAmount: amt + disc,
+            paidAmount: 0,
+            discount: 0,
+            status: 'unpaid',
+            paidDate: null
+          });
+          inst = studentFee.monthlyInstallments[studentFee.monthlyInstallments.length - 1];
+          studentFee.durationMonths = studentFee.monthlyInstallments.length;
+        }
+        inst.paidAmount += amt;
+        inst.discount += disc;
+        if (inst.paidAmount + inst.discount > inst.dueAmount) {
+          inst.dueAmount = inst.paidAmount + inst.discount;
+        }
+        inst.paidDate = validPayDate;
+      }
+    }
+    await studentFee.save();
+  }
+
+  const receiptNumber = await generateReceiptNumber();
+  const receipt = await FeeReceipt.create({
+    receiptNumber,
+    studentFeeId: invoice.studentFeeId,
+    invoiceId: invoice._id,
+    invoiceNumber: invoice.invoiceNumber,
+    rollNumber: invoice.rollNumber,
+    studentName: invoice.studentName,
+    fatherName: invoice.fatherName || '',
+    phone: invoice.phone || '',
+    courseName: invoice.courseName,
+    session: invoice.session || '2026-2027',
+    items: receiptItems,
+    subtotal: payAmt + receiptDiscount,
+    discount: receiptDiscount,
+    totalAmount: payAmt,
+    paymentMode,
+    transactionRef: transactionRef || '',
+    paymentDate: validPayDate,
+    collectedBy: (collectedBy || 'Admin Office').trim(),
+    remarks: remarks || `Invoice ${invoice.invoiceNumber}`,
+    totalPaidTillDate: studentFee?.totalPaid || payAmt,
+    balanceAfterPayment: Math.max(0, invoice.balanceAmount - payAmt),
+    totalCourseFeeSnapshot: studentFee?.totalCourseFee || invoice.totalAmount,
+    status: 'active'
+  });
+
+  invoice.payments.push({
+    receiptId: receipt._id,
+    receiptNumber: receipt.receiptNumber,
+    amount: payAmt,
+    paymentMode,
+    transactionRef: transactionRef || '',
+    paymentDate: validPayDate,
+    collectedBy: (collectedBy || 'Admin Office').trim(),
+    remarks: remarks || ''
+  });
+
+  await invoice.save();
+  return { invoice, receipt, studentFee };
+}
+
+router.get('/invoices', async (req, res) => {
+  try {
+    const {
+      search = '',
+      status = 'All',
+      course = 'All',
+      month = 'All',
+      studentFeeId = ''
+    } = req.query;
+
+    const allInvoices = await FeeInvoice.find().sort({ createdAt: -1 }).lean();
+
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+    let liveCount = 0;
+    let billedTotal = 0;
+    let collectedTotal = 0;
+    let outstandingTotal = 0;
+    let overdueTotal = 0;
+    let overdueCount = 0;
+
+    const courseSet = new Set();
+    const monthSet = new Set();
+
+    const enriched = allInvoices.map((inv) => {
+      const dueDt = inv.dueDate ? new Date(inv.dueDate) : null;
+      const isOverdue =
+        inv.status !== 'cancelled' &&
+        inv.status !== 'paid' &&
+        (inv.balanceAmount || 0) > 0 &&
+        dueDt &&
+        !isNaN(dueDt.getTime()) &&
+        dueDt < startOfToday;
+
+      if (inv.courseName) courseSet.add(inv.courseName);
+      if (inv.billingMonth) monthSet.add(inv.billingMonth);
+
+      if (inv.status !== 'cancelled') {
+        liveCount += 1;
+        billedTotal += inv.totalAmount || 0;
+        collectedTotal += inv.paidAmount || 0;
+        outstandingTotal += inv.balanceAmount || 0;
+        if (isOverdue) {
+          overdueCount += 1;
+          overdueTotal += inv.balanceAmount || 0;
+        }
+      }
+
+      return {
+        ...inv,
+        isOverdue,
+        effectiveStatus: inv.status === 'cancelled' ? 'cancelled' : isOverdue ? 'overdue' : inv.status
+      };
+    });
+
+    const q = search.trim().toLowerCase();
+    const filtered = enriched.filter((inv) => {
+      if (studentFeeId && String(inv.studentFeeId) !== String(studentFeeId)) return false;
+
+      if (status && status !== 'All') {
+        const stLower = status.toLowerCase();
+        if (stLower === 'overdue') {
+          if (!inv.isOverdue) return false;
+        } else if (inv.status !== stLower) {
+          return false;
+        }
+      }
+
+      if (course && course !== 'All' && inv.courseName !== course) return false;
+      if (month && month !== 'All' && inv.billingMonth !== month) return false;
+
+      if (q) {
+        const itemLabels = (inv.items || []).map((i) => `${i.label} ${i.monthLabel || ''}`).join(' ').toLowerCase();
+        const collectors = (inv.payments || []).map((p) => p.collectedBy || '').join(' ').toLowerCase();
+        const match =
+          (inv.invoiceNumber || '').toLowerCase().includes(q) ||
+          (inv.studentName || '').toLowerCase().includes(q) ||
+          (inv.rollNumber || '').toLowerCase().includes(q) ||
+          (inv.fatherName || '').toLowerCase().includes(q) ||
+          (inv.phone || '').toLowerCase().includes(q) ||
+          (inv.courseName || '').toLowerCase().includes(q) ||
+          (inv.billingMonth || '').toLowerCase().includes(q) ||
+          itemLabels.includes(q) ||
+          collectors.includes(q);
+        if (!match) return false;
+      }
+
+      return true;
+    });
+
+    const collectedPercent = billedTotal > 0 ? Math.round((collectedTotal / billedTotal) * 100) : 0;
+    const outstandingPercent = billedTotal > 0 ? Math.max(0, 100 - collectedPercent) : 0;
+
+    res.json({
+      invoices: filtered,
+      kpis: {
+        liveCount,
+        billedTotal,
+        collectedTotal,
+        collectedPercent,
+        outstandingTotal,
+        outstandingPercent,
+        overdueTotal,
+        overdueCount
+      },
+      distinctCourses: Array.from(courseSet).sort(),
+      distinctMonths: Array.from(monthSet)
+    });
+  } catch (err) {
+    console.error('List invoices error:', err);
+    res.status(500).json({ message: 'Failed to load fee invoices', error: err.message });
+  }
+});
+
+router.post('/invoices', async (req, res) => {
+  try {
+    const {
+      studentFeeId = null,
+      newStudent = null,
+      billingMonth = '',
+      dueDate,
+      items = [],
+      notes = '',
+      collectPayment = null
+    } = req.body;
+
+    const cleanItems = normalizeInvoiceItems(items, billingMonth);
+    if (cleanItems.length === 0) {
+      return res.status(400).json({ message: 'Please add at least one valid fee item with amount > 0' });
+    }
+
+    let studentFee = null;
+    let createdNewStudent = false;
+    if (studentFeeId) {
+      studentFee = await StudentFee.findById(studentFeeId);
+      if (!studentFee) {
+        return res.status(404).json({ message: 'Selected student not found' });
+      }
+    } else if (newStudent) {
+      const {
+        rollNumber,
+        studentName,
+        fatherName = '',
+        motherName = '',
+        phone,
+        email = '',
+        address = '',
+        coursePlanId = null,
+        courseName,
+        shortCode = '',
+        session = '2026-2027',
+        batchTiming = 'Morning (09:00 AM)',
+        admissionDate,
+        dateOfBirth = null,
+        religion = '',
+        sex = '',
+        aadhaarNumber = '',
+        education = '',
+        centerName = 'NIICT Janghai',
+        photo = '',
+        monthlyFeeAmount = 0
+      } = newStudent;
+
+      if (!studentName || !phone || !courseName) {
+        return res.status(400).json({ message: 'Student Name, Mobile Number, and Course are required' });
+      }
+
+      const finalRoll = (rollNumber && rollNumber.trim())
+        ? rollNumber.trim().toUpperCase()
+        : await generateFeeRollNumber();
+
+      const admDateObj = admissionDate ? new Date(admissionDate) : new Date();
+      studentFee = await StudentFee.create({
+        rollNumber: finalRoll,
+        coursePlanId: coursePlanId || null,
+        studentName: studentName.trim(),
+        fatherName: fatherName.trim(),
+        motherName: motherName.trim(),
+        phone: phone.trim(),
+        email: email.trim(),
+        address: address.trim(),
+        courseName: courseName.trim(),
+        shortCode: shortCode.trim() || deriveShortCode(courseName),
+        session: session.trim() || '2026-2027',
+        batchTiming: batchTiming.trim(),
+        admissionDate: isNaN(admDateObj.getTime()) ? new Date() : admDateObj,
+        dateOfBirth: dateOfBirth && !isNaN(new Date(dateOfBirth).getTime()) ? new Date(dateOfBirth) : null,
+        religion: (religion || '').trim(),
+        sex: (sex || '').trim(),
+        aadhaarNumber: (aadhaarNumber || '').trim(),
+        education: (education || '').trim(),
+        centerName: (centerName || 'NIICT Janghai').trim(),
+        photo: photo || '',
+        durationMonths: 1,
+        admissionFee: { total: 0, paid: 0, discount: 0 },
+        bookFee: { total: 0, paid: 0, discount: 0, booksIssued: false },
+        monthlyFeeAmount: Math.max(0, Number(monthlyFeeAmount) || 0),
+        monthlyInstallments: []
+      });
+      createdNewStudent = true;
+    } else {
+      return res.status(400).json({ message: 'Please select an existing student or add a new student' });
+    }
+
+    const dueDtObj = dueDate ? new Date(dueDate) : new Date();
+    const validDue = isNaN(dueDtObj.getTime()) ? new Date() : dueDtObj;
+    const finalMonth = (billingMonth || cleanItems.find((i) => i.monthLabel)?.monthLabel || `${MONTH_NAMES[validDue.getMonth()]} ${validDue.getFullYear()}`).trim();
+
+    const invoiceNumber = await generateInvoiceNumber();
+    const invoice = await FeeInvoice.create({
+      invoiceNumber,
+      studentFeeId: studentFee._id,
+      rollNumber: studentFee.rollNumber,
+      studentName: studentFee.studentName,
+      fatherName: studentFee.fatherName || '',
+      phone: studentFee.phone || '',
+      courseName: studentFee.courseName,
+      shortCode: studentFee.shortCode || '',
+      batchTiming: studentFee.batchTiming || '',
+      session: studentFee.session || '2026-2027',
+      billingMonth: finalMonth,
+      dueDate: validDue,
+      items: cleanItems,
+      notes: (notes || '').trim(),
+      payments: []
+    });
+
+    let createdReceipt = null;
+    if (collectPayment && collectPayment.collectNow) {
+      const payAmount = collectPayment.amount !== undefined
+        ? Math.min(invoice.totalAmount, Math.max(0, Number(collectPayment.amount) || 0))
+        : invoice.totalAmount;
+
+      if (payAmount > 0) {
+        const payRes = await applyInvoicePayment({
+          invoice,
+          amount: payAmount,
+          paymentMode: collectPayment.paymentMode || 'Cash',
+          transactionRef: collectPayment.transactionRef || '',
+          paymentDate: collectPayment.paymentDate,
+          collectedBy: collectPayment.collectedBy || 'Admin Office',
+          remarks: collectPayment.remarks || '',
+          markBooksIssued: collectPayment.markBooksIssued !== false
+        });
+        createdReceipt = payRes.receipt;
+        studentFee = payRes.studentFee;
+      }
+    }
+
+    res.status(201).json({ invoice, receipt: createdReceipt, studentFee });
+  } catch (err) {
+    if (createdNewStudent && studentFee?._id) {
+      await FeeInvoice.deleteMany({ studentFeeId: studentFee._id }).catch(() => {});
+      await FeeReceipt.deleteMany({ studentFeeId: studentFee._id }).catch(() => {});
+      await StudentFee.findByIdAndDelete(studentFee._id).catch(() => {});
+    }
+    if (err.code === 11000) {
+      return res.status(400).json({ message: 'Roll number or invoice number already exists' });
+    }
+    res.status(err.status || 400).json({ message: err.message || 'Failed to create invoice' });
+  }
+});
+
+router.put('/invoices/:id', async (req, res) => {
+  try {
+    const invoice = await FeeInvoice.findById(req.params.id);
+    if (!invoice) return res.status(404).json({ message: 'Invoice not found' });
+    if (invoice.status === 'cancelled') {
+      return res.status(400).json({ message: 'Cancelled invoice cannot be edited' });
+    }
+
+    const { billingMonth, dueDate, items, notes } = req.body;
+    if (billingMonth !== undefined) invoice.billingMonth = String(billingMonth).trim();
+    if (dueDate !== undefined) {
+      const dt = new Date(dueDate);
+      if (!isNaN(dt.getTime())) invoice.dueDate = dt;
+    }
+    if (notes !== undefined) invoice.notes = String(notes).trim();
+
+    if (Array.isArray(items)) {
+      const cleanItems = normalizeInvoiceItems(items, invoice.billingMonth);
+      if (cleanItems.length === 0) {
+        return res.status(400).json({ message: 'Invoice must contain at least one item with amount > 0' });
+      }
+      const nextNet = cleanItems.reduce((s, it) => s + Math.max(0, it.amount - it.discount), 0);
+      if (nextNet < invoice.paidAmount) {
+        return res.status(400).json({
+          message: `Updated net total (₹${nextNet}) cannot be less than already paid amount (₹${invoice.paidAmount})`
+        });
+      }
+      invoice.items = cleanItems;
+    }
+
+    await invoice.save();
+    res.json(invoice);
+  } catch (err) {
+    res.status(400).json({ message: err.message || 'Failed to update invoice' });
+  }
+});
+
+router.post('/invoices/:id/pay', async (req, res) => {
+  try {
+    const invoice = await FeeInvoice.findById(req.params.id);
+    if (!invoice) return res.status(404).json({ message: 'Invoice not found' });
+    if (invoice.status === 'cancelled') {
+      return res.status(400).json({ message: 'Cannot collect payment for a cancelled invoice' });
+    }
+    if (invoice.balanceAmount <= 0) {
+      return res.status(400).json({ message: 'This invoice is already fully paid' });
+    }
+
+    const result = await applyInvoicePayment({
+      invoice,
+      amount: req.body.amount !== undefined ? req.body.amount : invoice.balanceAmount,
+      paymentMode: req.body.paymentMode || 'Cash',
+      transactionRef: req.body.transactionRef || '',
+      paymentDate: req.body.paymentDate,
+      collectedBy: req.body.collectedBy || 'Admin Office',
+      remarks: req.body.remarks || '',
+      markBooksIssued: req.body.markBooksIssued !== false
+    });
+
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(err.status || 400).json({ message: err.message || 'Payment collection failed' });
+  }
+});
+
+router.post('/invoices/:id/cancel', async (req, res) => {
+  try {
+    const invoice = await FeeInvoice.findById(req.params.id);
+    if (!invoice) return res.status(404).json({ message: 'Invoice not found' });
+    if (invoice.status === 'cancelled') {
+      return res.status(400).json({ message: 'Invoice is already cancelled' });
+    }
+
+    const reason = (req.body && req.body.reason) ? String(req.body.reason).trim() : 'Cancelled by Admin';
+    invoice.status = 'cancelled';
+    invoice.cancelledAt = new Date();
+    invoice.cancelReason = reason;
+
+    // Cancel linked active receipts and rollback StudentFee totals
+    const receiptIds = (invoice.payments || []).map((p) => p.receiptId).filter(Boolean);
+    if (receiptIds.length > 0) {
+      const linkedReceipts = await FeeReceipt.find({ _id: { $in: receiptIds }, status: 'active' });
+      const studentFee = await StudentFee.findById(invoice.studentFeeId);
+      for (const rcp of linkedReceipts) {
+        rcp.status = 'cancelled';
+        rcp.cancelledAt = new Date();
+        rcp.cancelReason = `Invoice ${invoice.invoiceNumber} cancelled: ${reason}`;
+        await rcp.save();
+
+        if (studentFee) {
+          for (const item of rcp.items) {
+            const amt = Math.max(0, Number(item.amount) || 0);
+            const disc = Math.max(0, Number(item.discount) || 0);
+            if (item.category === 'admission') {
+              studentFee.admissionFee.paid = Math.max(0, studentFee.admissionFee.paid - amt);
+              studentFee.admissionFee.discount = Math.max(0, studentFee.admissionFee.discount - disc);
+            } else if (item.category === 'book') {
+              studentFee.bookFee.paid = Math.max(0, studentFee.bookFee.paid - amt);
+              studentFee.bookFee.discount = Math.max(0, studentFee.bookFee.discount - disc);
+            } else if (item.category === 'monthly' && item.monthLabel) {
+              const inst = (studentFee.monthlyInstallments || []).find(
+                (m) => (m.monthLabel || '').toLowerCase() === item.monthLabel.toLowerCase()
+              );
+              if (inst) {
+                inst.paidAmount = Math.max(0, inst.paidAmount - amt);
+                inst.discount = Math.max(0, inst.discount - disc);
+              }
+            }
+          }
+        }
+      }
+      if (studentFee) await studentFee.save();
+    }
+
+    await invoice.save();
+    res.json({ invoice });
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to cancel invoice', error: err.message });
+  }
+});
+
+router.post('/invoices/batch-generate', async (req, res) => {
+  try {
+    const {
+      studentFeeIds = [],
+      courseName = 'All',
+      billingMonth = '',
+      dueDate,
+      includeStudentMonthly = true,
+      monthlyOverride = null,
+      extraItems = [],
+      skipDuplicates = true,
+      notes = ''
+    } = req.body;
+
+    let targetStudents = [];
+    if (Array.isArray(studentFeeIds) && studentFeeIds.length > 0) {
+      targetStudents = await StudentFee.find({ _id: { $in: studentFeeIds } });
+    } else {
+      const q = courseName && courseName !== 'All' ? { courseName } : {};
+      targetStudents = await StudentFee.find(q);
+    }
+
+    if (targetStudents.length === 0) {
+      return res.status(400).json({ message: 'No matching students found to generate invoices' });
+    }
+
+    const dueDtObj = dueDate ? new Date(dueDate) : new Date();
+    const validDue = isNaN(dueDtObj.getTime()) ? new Date() : dueDtObj;
+    const finalMonth = (billingMonth || `${MONTH_NAMES[validDue.getMonth()]} ${validDue.getFullYear()}`).trim();
+
+    const createdInvoices = [];
+    let skippedCount = 0;
+
+    for (const s of targetStudents) {
+      if (skipDuplicates) {
+        const existing = await FeeInvoice.findOne({
+          studentFeeId: s._id,
+          billingMonth: finalMonth,
+          status: { $ne: 'cancelled' }
+        });
+        if (existing) {
+          skippedCount++;
+          continue;
+        }
+      }
+
+      const invItems = [];
+      if (includeStudentMonthly) {
+        const monAmt = monthlyOverride !== null && monthlyOverride !== '' && Number(monthlyOverride) >= 0
+          ? Number(monthlyOverride)
+          : (Number(s.monthlyFeeAmount) || 0);
+        if (monAmt > 0) {
+          invItems.push({
+            category: 'monthly',
+            label: `Monthly Tuition Fee - ${finalMonth}`,
+            monthLabel: finalMonth,
+            amount: monAmt,
+            discount: 0
+          });
+        }
+      }
+
+      const normalizedExtras = normalizeInvoiceItems(extraItems, finalMonth);
+      invItems.push(...normalizedExtras);
+
+      if (invItems.length === 0) {
+        skippedCount++;
+        continue;
+      }
+
+      const invoiceNumber = await generateInvoiceNumber();
+      const inv = await FeeInvoice.create({
+        invoiceNumber,
+        studentFeeId: s._id,
+        rollNumber: s.rollNumber,
+        studentName: s.studentName,
+        fatherName: s.fatherName || '',
+        phone: s.phone || '',
+        courseName: s.courseName,
+        shortCode: s.shortCode || '',
+        batchTiming: s.batchTiming || '',
+        session: s.session || '2026-2027',
+        billingMonth: finalMonth,
+        dueDate: validDue,
+        items: invItems,
+        notes: (notes || '').trim(),
+        payments: []
+      });
+      createdInvoices.push(inv);
+    }
+
+    res.status(201).json({
+      createdCount: createdInvoices.length,
+      skippedCount,
+      invoices: createdInvoices
+    });
+  } catch (err) {
+    console.error('Batch generate invoices error:', err);
+    res.status(400).json({ message: err.message || 'Batch invoice generation failed' });
   }
 });
 

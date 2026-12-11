@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const receiptItemSchema = new mongoose.Schema({
   category: {
     type: String,
-    enum: ['admission', 'book', 'monthly', 'other'],
+    enum: ['admission', 'book', 'monthly', 'exam', 'lab', 'certificate', 'other'],
     required: true
   },
   label: { type: String, required: true },
@@ -27,6 +27,13 @@ const feeReceiptSchema = new mongoose.Schema({
     required: true,
     index: true
   },
+  invoiceId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'FeeInvoice',
+    default: null,
+    index: true
+  },
+  invoiceNumber: { type: String, default: '', trim: true },
   rollNumber: { type: String, required: true },
   studentName: { type: String, required: true },
   fatherName: { type: String, default: '' },

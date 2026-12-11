@@ -15,7 +15,8 @@ const admissionSchema = new mongoose.Schema({
   },
   email: {
     type: String,
-    required: true
+    required: false,
+    default: ''
   },
   phone: {
     type: String,
@@ -24,6 +25,30 @@ const admissionSchema = new mongoose.Schema({
   course: {
     type: String,
     required: true
+  },
+  religion: {
+    type: String,
+    default: ''
+  },
+  sex: {
+    type: String,
+    default: ''
+  },
+  aadhaarNumber: {
+    type: String,
+    default: ''
+  },
+  centerName: {
+    type: String,
+    default: 'NIICT Janghai'
+  },
+  admissionFee: {
+    type: Number,
+    default: 0
+  },
+  admissionMonth: {
+    type: String,
+    default: ''
   },
   dateOfBirth: {
     type: Date,
