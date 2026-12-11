@@ -1,0 +1,1098 @@
+const express = require('express');
+const router = express.Router();
+const mongoose = require('mongoose');
+const Course = require('../models/Course');
+const CourseFeePlan = require('../models/CourseFeePlan');
+const StudentFee = require('../models/StudentFee');
+const FeeReceipt = require('../models/FeeReceipt');
+const Admission = require('../models/Admission');
+const Counter = require('../models/Counter');
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const STANDARD_COMPUTER_COURSES = [
+  { courseName: 'O Level (NIELIT)', shortCode: 'O-LEVEL', durationMonths: 12, admissionFee: 1000, bookFee: 1200, monthlyFee: 1000 },
+  { courseName: 'BCC (Basic Computer Course)', shortCode: 'BCC', durationMonths: 3, admissionFee: 400, bookFee: 300, monthlyFee: 600 },
+  { courseName: 'CCA (Certificate in Computer Applications)', shortCode: 'CCA', durationMonths: 6, admissionFee: 500, bookFee: 500, monthlyFee: 550 },
+  { courseName: 'DTP (Desktop Publishing)', shortCode: 'DTP', durationMonths: 3, admissionFee: 500, bookFee: 400, monthlyFee: 700 },
+  { courseName: 'DIT (Diploma in Information Technology)', shortCode: 'DIT', durationMonths: 12, admissionFee: 800, bookFee: 900, monthlyFee: 650 }
+];
+
+function parseDurationMonths(durationStr, fallback = 3) {
+  if (!durationStr) return fallback;
+  const s = String(durationStr).toLowerCase();
+  const yearMatch = s.match(/(\d+)\s*year/);
+  if (yearMatch) return Math.max(1, parseInt(yearMatch[1], 10) * 12);
+  const monthMatch = s.match(/(\d+)\s*month/);
+  if (monthMatch) return Math.max(1, parseInt(monthMatch[1], 10));
+  const numMatch = s.match(/(\d+)/);
+  if (numMatch) return Math.max(1, parseInt(numMatch[1], 10));
+  return fallback;
+}
+
+function deriveShortCode(title = '') {
+  const paren = title.match(/\(([^)]+)\)/);
+  if (paren && paren[1].length <= 12) return paren[1].toUpperCase();
+  const firstWord = title.trim().split(/[\s(]/)[0] || '';
+  return firstWord.slice(0, 10).toUpperCase();
+}
+
+function deriveBreakdownFromCourse(course) {
+  const durationMonths = course.durationMonths > 0
+    ? course.durationMonths
+    : parseDurationMonths(course.duration, 3);
+
+  const hasExplicit =
+    (Number(course.admissionFee) || 0) > 0 ||
+    (Number(course.bookFee) || 0) > 0 ||
+    (Number(course.monthlyFee) || 0) > 0;
+
+  if (hasExplicit) {
+    return {
+      durationMonths,
+      admissionFee: Math.max(0, Number(course.admissionFee) || 0),
+      bookFee: Math.max(0, Number(course.bookFee) || 0),
+      monthlyFee: Math.max(0, Number(course.monthlyFee) || 0)
+    };
+  }
+
+  const totalPrice = Number(String(course.price || '').replace(/[^0-9.]/g, '')) || 0;
+  if (totalPrice <= 0) {
+    return { durationMonths, admissionFee: 500, bookFee: 500, monthlyFee: 500 };
+  }
+
+  let admissionFee = totalPrice >= 8000 ? 1000 : totalPrice >= 4000 ? 500 : 400;
+  let bookFee = totalPrice >= 8000 ? 1000 : totalPrice >= 4000 ? 500 : 300;
+
+  if (admissionFee + bookFee >= totalPrice) {
+    admissionFee = Math.round(totalPrice * 0.2);
+    bookFee = Math.round(totalPrice * 0.15);
+  }
+
+  const remainder = Math.max(0, totalPrice - admissionFee - bookFee);
+  const rawMonthly = durationMonths > 0 ? remainder / durationMonths : remainder;
+  const monthlyFee = rawMonthly >= 100
+    ? Math.floor(rawMonthly / 50) * 50
+    : Math.floor(rawMonthly);
+  const leftover = remainder - monthlyFee * durationMonths;
+  admissionFee += Math.max(0, Math.round(leftover));
+
+  return { durationMonths, admissionFee, bookFee, monthlyFee };
+}
+
+async function syncCoursesToFeePlans() {
+  const catalogCourses = await Course.find().sort({ createdAt: 1 });
+  const existingPlans = await CourseFeePlan.find();
+
+  for (const course of catalogCourses) {
+    const matched = existingPlans.find(
+      (p) =>
+        (p.courseId && String(p.courseId) === String(course._id)) ||
+        p.courseName.toLowerCase() === (course.title || '').trim().toLowerCase()
+    );
+
+    if (!matched && course.title) {
+      const breakdown = deriveBreakdownFromCourse(course);
+      try {
+        await CourseFeePlan.create({
+          courseId: course._id,
+          courseName: course.title.trim(),
+          shortCode: deriveShortCode(course.title),
+          category: 'Computer Course',
+          durationMonths: breakdown.durationMonths,
+          admissionFee: breakdown.admissionFee,
+          bookFee: breakdown.bookFee,
+          monthlyFee: breakdown.monthlyFee,
+          description: course.description || ''
+        });
+      } catch (err) {
+        if (err.code !== 11000) console.error('Course sync warning:', err.message);
+      }
+    }
+  }
+
+  const initFlag = await Counter.findById('fee_courses_initialized');
+  if (!initFlag) {
+    for (const std of STANDARD_COMPUTER_COURSES) {
+      const exists = await CourseFeePlan.findOne({
+        $or: [
+          { courseName: new RegExp(`^${std.courseName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
+          { shortCode: std.shortCode }
+        ]
+      });
+      if (!exists) {
+        try {
+          await CourseFeePlan.create({ ...std, category: 'Computer Course' });
+        } catch (_) {
+          // ignore duplicate
+        }
+      }
+    }
+    await Counter.findOneAndUpdate(
+      { _id: 'fee_courses_initialized' },
+      { $set: { seq: 1 } },
+      { upsert: true }
+    );
+  }
+}
+
+function buildMonthlyInstallments(admissionDateVal, durationMonths, monthlyFeeAmount, startIndex = 1, monthOffsetStart = 0) {
+  const baseDate = admissionDateVal ? new Date(admissionDateVal) : new Date();
+  const validBase = isNaN(baseDate.getTime()) ? new Date() : baseDate;
+  const safeDay = Math.min(validBase.getDate(), 28);
+  const baseYear = validBase.getFullYear();
+  const baseMonth = validBase.getMonth();
+
+  const installments = [];
+  for (let i = 0; i < durationMonths; i++) {
+    const d = new Date(baseYear, baseMonth + monthOffsetStart + i, safeDay, 12, 0, 0);
+    const label = `${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}`;
+    const amt = Math.max(0, Number(monthlyFeeAmount) || 0);
+    installments.push({
+      monthIndex: startIndex + i,
+      monthLabel: label,
+      dueDate: d,
+      dueAmount: amt,
+      paidAmount: 0,
+      discount: 0,
+      status: amt === 0 ? 'paid' : 'unpaid',
+      paidDate: null
+    });
+  }
+  return installments;
+}
+
+async function generateFeeRollNumber() {
+  const counterId = 'fee_student_roll';
+  for (let i = 0; i < 15; i++) {
+    const counter = await Counter.findOneAndUpdate(
+      { _id: counterId },
+      { $inc: { seq: 1 } },
+      { new: true, upsert: true }
+    );
+    const yr = String(new Date().getFullYear()).slice(-2);
+    const candidate = `NIICT-F${yr}-${String(counter.seq).padStart(4, '0')}`;
+    const exists = await StudentFee.findOne({ rollNumber: candidate });
+    if (!exists) return candidate;
+  }
+  throw new Error('Could not generate unique student roll number');
+}
+
+async function generateReceiptNumber() {
+  const counterId = 'fee_receipt_seq';
+  const year = new Date().getFullYear();
+  for (let i = 0; i < 15; i++) {
+    const counter = await Counter.findOneAndUpdate(
+      { _id: counterId },
+      { $inc: { seq: 1 } },
+      { new: true, upsert: true }
+    );
+    const candidate = `NIICT-RCP-${year}-${String(counter.seq).padStart(4, '0')}`;
+    const exists = await FeeReceipt.findOne({ receiptNumber: candidate });
+    if (!exists) return candidate;
+  }
+  throw new Error('Could not generate unique receipt number');
+}
+
+async function applyPaymentAndCreateReceipt(studentFee, payload) {
+  const {
+    items = [],
+    paymentMode = 'Cash',
+    transactionRef = '',
+    paymentDate,
+    collectedBy = 'Admin Office',
+    remarks = ''
+  } = payload || {};
+
+  if (!Array.isArray(items) || items.length === 0) {
+    throw { status: 400, message: 'Select at least one fee item to collect.' };
+  }
+
+  const payDateObj = paymentDate ? new Date(paymentDate) : new Date();
+  const validPayDate = isNaN(payDateObj.getTime()) ? new Date() : payDateObj;
+
+  const receiptItems = [];
+  let totalDiscount = 0;
+  let totalAmount = 0;
+
+  for (const rawItem of items) {
+    const category = rawItem.category;
+    const amount = Math.max(0, Number(rawItem.amount) || 0);
+    const discount = Math.max(0, Number(rawItem.discount) || 0);
+
+    if (amount + discount <= 0) {
+      throw { status: 400, message: `Amount or discount must be greater than 0 for ${rawItem.label || category}` };
+    }
+
+    if (category === 'admission') {
+      studentFee.admissionFee.paid += amount;
+      studentFee.admissionFee.discount += discount;
+      const totalAdmSettled = studentFee.admissionFee.paid + studentFee.admissionFee.discount;
+      if (totalAdmSettled > studentFee.admissionFee.total) {
+        studentFee.admissionFee.total = totalAdmSettled;
+      }
+      studentFee.admissionFee.paidDate = validPayDate;
+      receiptItems.push({
+        category: 'admission',
+        label: rawItem.label || 'Admission Fee (प्रवेश शुल्क)',
+        amount,
+        discount
+      });
+    } else if (category === 'book') {
+      studentFee.bookFee.paid += amount;
+      studentFee.bookFee.discount += discount;
+      const totalBookSettled = studentFee.bookFee.paid + studentFee.bookFee.discount;
+      if (totalBookSettled > studentFee.bookFee.total) {
+        studentFee.bookFee.total = totalBookSettled;
+      }
+      studentFee.bookFee.paidDate = validPayDate;
+      if (rawItem.markBooksIssued) {
+        studentFee.bookFee.booksIssued = true;
+        studentFee.bookFee.booksIssuedDate = validPayDate;
+      }
+      receiptItems.push({
+        category: 'book',
+        label: rawItem.label || 'Book & Study Material Fee (किताब शुल्क)',
+        amount,
+        discount
+      });
+    } else if (category === 'monthly') {
+      const monthIndexNum = rawItem.monthIndex !== undefined && rawItem.monthIndex !== null ? Number(rawItem.monthIndex) : null;
+      const rawMonthLabel = (rawItem.monthLabel || '').trim();
+      let inst = null;
+      if (monthIndexNum) {
+        inst = (studentFee.monthlyInstallments || []).find((m) => m.monthIndex === monthIndexNum);
+      }
+      if (!inst && rawMonthLabel) {
+        inst = (studentFee.monthlyInstallments || []).find(
+          (m) => (m.monthLabel || '').toLowerCase() === rawMonthLabel.toLowerCase()
+        );
+      }
+
+      if (!inst) {
+        const nextIndex =
+          (studentFee.monthlyInstallments || []).reduce((mx, m) => Math.max(mx, m.monthIndex || 0), 0) + 1;
+        const labelToUse =
+          rawMonthLabel || `${MONTH_NAMES[validPayDate.getMonth()]} ${validPayDate.getFullYear()}`;
+        inst = {
+          monthIndex: monthIndexNum || nextIndex,
+          monthLabel: labelToUse,
+          dueDate: validPayDate,
+          dueAmount: amount + discount,
+          paidAmount: 0,
+          discount: 0,
+          status: 'unpaid',
+          paidDate: null
+        };
+        studentFee.monthlyInstallments.push(inst);
+        inst = studentFee.monthlyInstallments[studentFee.monthlyInstallments.length - 1];
+        studentFee.durationMonths = studentFee.monthlyInstallments.length;
+      }
+
+      inst.paidAmount += amount;
+      inst.discount += discount;
+      if (inst.paidAmount + inst.discount > inst.dueAmount) {
+        inst.dueAmount = inst.paidAmount + inst.discount;
+      }
+      inst.paidDate = validPayDate;
+      receiptItems.push({
+        category: 'monthly',
+        label: rawItem.label || `Monthly Tuition Fee - ${inst.monthLabel}`,
+        monthIndex: inst.monthIndex,
+        monthLabel: inst.monthLabel,
+        amount,
+        discount
+      });
+    } else if (category === 'other') {
+      receiptItems.push({
+        category: 'other',
+        label: rawItem.label || 'Exam / Certificate / Other Fee',
+        amount,
+        discount
+      });
+    } else {
+      throw { status: 400, message: `Invalid fee category: ${category}` };
+    }
+
+    totalAmount += amount;
+    totalDiscount += discount;
+  }
+
+  await studentFee.save();
+
+  const receiptNumber = await generateReceiptNumber();
+  const receipt = await FeeReceipt.create({
+    receiptNumber,
+    studentFeeId: studentFee._id,
+    rollNumber: studentFee.rollNumber,
+    studentName: studentFee.studentName,
+    fatherName: studentFee.fatherName || '',
+    phone: studentFee.phone || '',
+    courseName: studentFee.courseName,
+    session: studentFee.session || '2026-2027',
+    items: receiptItems,
+    subtotal: totalAmount + totalDiscount,
+    discount: totalDiscount,
+    totalAmount,
+    paymentMode,
+    transactionRef: transactionRef || '',
+    paymentDate: validPayDate,
+    collectedBy: collectedBy || 'Admin Office',
+    remarks: remarks || '',
+    totalPaidTillDate: studentFee.totalPaid,
+    balanceAfterPayment: studentFee.balanceDue,
+    totalCourseFeeSnapshot: studentFee.totalCourseFee,
+    status: 'active'
+  });
+
+  return { studentFee, receipt };
+}
+
+// =========================================================
+// 1. SUMMARY / DASHBOARD STATS
+// =========================================================
+router.get('/summary', async (req, res) => {
+  try {
+    await syncCoursesToFeePlans();
+    const [students, receipts, coursePlans] = await Promise.all([
+      StudentFee.find(),
+      FeeReceipt.find({ status: 'active' }),
+      CourseFeePlan.find({ isActive: true })
+    ]);
+
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+
+    let totalExpected = 0;
+    let totalCollected = 0;
+    let totalBalance = 0;
+    let totalDiscount = 0;
+    let admissionCollected = 0;
+    let bookCollected = 0;
+    let monthlyCollected = 0;
+    let paidStudents = 0;
+    let pendingStudents = 0;
+
+    const courseBreakdownMap = new Map();
+
+    for (const s of students) {
+      totalExpected += s.totalCourseFee || 0;
+      totalCollected += s.totalPaid || 0;
+      totalBalance += s.balanceDue || 0;
+      totalDiscount += s.totalDiscount || 0;
+
+      const admPaid = s.admissionFee?.paid || 0;
+      const bkPaid = s.bookFee?.paid || 0;
+      const monPaid = (s.monthlyInstallments || []).reduce((acc, m) => acc + (m.paidAmount || 0), 0);
+
+      admissionCollected += admPaid;
+      bookCollected += bkPaid;
+      monthlyCollected += monPaid;
+
+      if (s.feeStatus === 'paid') paidStudents++;
+      else pendingStudents++;
+
+      const key = s.courseName || 'Other';
+      if (!courseBreakdownMap.has(key)) {
+        courseBreakdownMap.set(key, {
+          courseName: key,
+          students: 0,
+          expectedFee: 0,
+          admissionCollected: 0,
+          bookCollected: 0,
+          monthlyCollected: 0,
+          totalCollected: 0,
+          balanceDue: 0
+        });
+      }
+      const entry = courseBreakdownMap.get(key);
+      entry.students += 1;
+      entry.expectedFee += s.totalCourseFee || 0;
+      entry.admissionCollected += admPaid;
+      entry.bookCollected += bkPaid;
+      entry.monthlyCollected += monPaid;
+      entry.totalCollected += s.totalPaid || 0;
+      entry.balanceDue += s.balanceDue || 0;
+    }
+
+    let todayCollection = 0;
+    let todayCash = 0;
+    let todayOnline = 0;
+    let monthCollection = 0;
+    const collectorMap = new Map();
+
+    for (const r of receipts) {
+      const dt = new Date(r.paymentDate || r.createdAt);
+      const amt = r.totalAmount || 0;
+      const isCash = (r.paymentMode || 'Cash') === 'Cash';
+
+      if (dt >= startOfToday) {
+        todayCollection += amt;
+        if (isCash) todayCash += amt;
+        else todayOnline += amt;
+      }
+      if (dt >= startOfMonth) monthCollection += amt;
+
+      const cName = (r.collectedBy || 'Admin Office').trim();
+      if (!collectorMap.has(cName)) {
+        collectorMap.set(cName, {
+          collectedBy: cName,
+          receipts: 0,
+          cashTotal: 0,
+          onlineTotal: 0,
+          totalCollected: 0
+        });
+      }
+      const cEntry = collectorMap.get(cName);
+      cEntry.receipts += 1;
+      if (isCash) cEntry.cashTotal += amt;
+      else cEntry.onlineTotal += amt;
+      cEntry.totalCollected += amt;
+    }
+
+    res.json({
+      totalStudents: students.length,
+      paidStudents,
+      pendingStudents,
+      totalCoursePlans: coursePlans.length,
+      totalReceipts: receipts.length,
+      totalExpected,
+      totalCollected,
+      totalBalance,
+      totalDiscount,
+      admissionCollected,
+      bookCollected,
+      monthlyCollected,
+      todayCollection,
+      todayCash,
+      todayOnline,
+      monthCollection,
+      courseBreakdown: Array.from(courseBreakdownMap.values()).sort((a, b) => b.totalCollected - a.totalCollected),
+      collectorBreakdown: Array.from(collectorMap.values()).sort((a, b) => b.totalCollected - a.totalCollected)
+    });
+  } catch (err) {
+    console.error('Fee summary error:', err);
+    res.status(500).json({ message: 'Failed to load fee summary', error: err.message });
+  }
+});
+
+// =========================================================
+// 2. COURSE FEE PLANS CRUD
+// =========================================================
+router.get('/courses', async (req, res) => {
+  try {
+    await syncCoursesToFeePlans();
+    const plans = await CourseFeePlan.find().sort({ courseName: 1 });
+    res.json(plans);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to fetch course fee plans', error: err.message });
+  }
+});
+
+router.post('/courses', async (req, res) => {
+  try {
+    const {
+      courseId = null,
+      courseName,
+      shortCode = '',
+      category = 'Computer Course',
+      durationMonths,
+      admissionFee,
+      bookFee,
+      monthlyFee,
+      description = '',
+      isActive = true
+    } = req.body;
+
+    if (!courseName || !courseName.trim()) {
+      return res.status(400).json({ message: 'Course name is required' });
+    }
+
+    const plan = await CourseFeePlan.create({
+      courseId: courseId || null,
+      courseName: courseName.trim(),
+      shortCode: shortCode.trim() || deriveShortCode(courseName),
+      category,
+      durationMonths: Math.max(1, Number(durationMonths) || 3),
+      admissionFee: Math.max(0, Number(admissionFee) || 0),
+      bookFee: Math.max(0, Number(bookFee) || 0),
+      monthlyFee: Math.max(0, Number(monthlyFee) || 0),
+      description,
+      isActive
+    });
+
+    res.status(201).json(plan);
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(400).json({ message: 'A fee plan for this course already exists' });
+    }
+    res.status(400).json({ message: err.message });
+  }
+});
+
+router.put('/courses/:id', async (req, res) => {
+  try {
+    const plan = await CourseFeePlan.findById(req.params.id);
+    if (!plan) return res.status(404).json({ message: 'Course fee plan not found' });
+
+    const fields = ['courseName', 'shortCode', 'category', 'durationMonths', 'admissionFee', 'bookFee', 'monthlyFee', 'description', 'isActive'];
+    fields.forEach((f) => {
+      if (req.body[f] !== undefined) {
+        if (['durationMonths', 'admissionFee', 'bookFee', 'monthlyFee'].includes(f)) {
+          plan[f] = Math.max(f === 'durationMonths' ? 1 : 0, Number(req.body[f]) || 0);
+        } else {
+          plan[f] = req.body[f];
+        }
+      }
+    });
+
+    const updated = await plan.save();
+
+    if (updated.courseId) {
+      await Course.findByIdAndUpdate(updated.courseId, {
+        admissionFee: updated.admissionFee,
+        bookFee: updated.bookFee,
+        monthlyFee: updated.monthlyFee,
+        durationMonths: updated.durationMonths
+      }).catch(() => {});
+    }
+
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+router.delete('/courses/:id', async (req, res) => {
+  try {
+    const deleted = await CourseFeePlan.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ message: 'Course fee plan not found' });
+    res.json({ message: 'Course fee plan deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// =========================================================
+// 3. UNLINKED ADMISSIONS IMPORT
+// =========================================================
+router.get('/unlinked-admissions', async (req, res) => {
+  try {
+    const [admissions, existingFees] = await Promise.all([
+      Admission.find().sort({ createdAt: -1 }),
+      StudentFee.find({ admissionId: { $ne: null } }, 'admissionId')
+    ]);
+    const linkedIds = new Set(existingFees.map((f) => String(f.admissionId)));
+    const unlinked = admissions.filter((a) => !linkedIds.has(String(a._id)));
+    res.json(unlinked);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to fetch unlinked admissions', error: err.message });
+  }
+});
+
+// =========================================================
+// 3.5 ROLL NUMBER / STUDENT AUTO-LOOKUP
+// =========================================================
+router.get('/lookup', async (req, res) => {
+  try {
+    const q = (req.query.q || '').trim();
+    if (!q) return res.json({ feeStudents: [], admissions: [] });
+
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exactRx = new RegExp(`^${escaped}$`, 'i');
+    const partialRx = new RegExp(escaped, 'i');
+
+    const feeStudents = await StudentFee.find({
+      $or: [
+        { rollNumber: partialRx },
+        { studentName: partialRx },
+        { phone: partialRx },
+        { fatherName: partialRx }
+      ]
+    })
+      .sort({ updatedAt: -1 })
+      .limit(12)
+      .lean();
+
+    // Prioritize exact rollNumber match first
+    feeStudents.sort((a, b) => {
+      const aExact = exactRx.test(a.rollNumber || '') ? 1 : 0;
+      const bExact = exactRx.test(b.rollNumber || '') ? 1 : 0;
+      return bExact - aExact;
+    });
+
+    const linkedAdmIds = new Set(feeStudents.map((s) => s.admissionId).filter(Boolean).map(String));
+    const admissionsRaw = await Admission.find({
+      $or: [
+        { rollNumber: partialRx },
+        { name: partialRx },
+        { phone: partialRx }
+      ]
+    })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .lean();
+
+    const admissions = admissionsRaw.filter((a) => !linkedAdmIds.has(String(a._id)));
+    res.json({ feeStudents, admissions });
+  } catch (err) {
+    res.status(500).json({ message: 'Lookup failed', error: err.message });
+  }
+});
+
+// =========================================================
+// 4. STUDENT FEE ACCOUNTS CRUD
+// =========================================================
+router.get('/students', async (req, res) => {
+  try {
+    const { search = '', course = '', status = '', session = '' } = req.query;
+    const query = {};
+    if (course && course !== 'All') query.courseName = course;
+    if (status && status !== 'All' && status !== 'book_due') query.feeStatus = status;
+    if (status === 'book_due') query['bookFee.status'] = { $ne: 'paid' };
+    if (session && session !== 'All') query.session = session;
+
+    if (search && search.trim()) {
+      const rx = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      query.$or = [
+        { studentName: rx },
+        { rollNumber: rx },
+        { phone: rx },
+        { fatherName: rx },
+        { courseName: rx }
+      ];
+    }
+
+    const students = await StudentFee.find(query).sort({ createdAt: -1 }).lean();
+    const studentIds = students.map((s) => s._id);
+
+    const activeReceipts = studentIds.length
+      ? await FeeReceipt.find({ studentFeeId: { $in: studentIds }, status: 'active' })
+          .sort({ paymentDate: -1, createdAt: -1 })
+          .lean()
+      : [];
+
+    const latestByStudent = new Map();
+    const countByStudent = new Map();
+    for (const r of activeReceipts) {
+      const key = String(r.studentFeeId);
+      countByStudent.set(key, (countByStudent.get(key) || 0) + 1);
+      if (!latestByStudent.has(key)) {
+        latestByStudent.set(key, {
+          _id: r._id,
+          receiptNumber: r.receiptNumber,
+          totalAmount: r.totalAmount,
+          paymentDate: r.paymentDate || r.createdAt,
+          paymentMode: r.paymentMode,
+          collectedBy: r.collectedBy || 'Admin Office',
+          items: r.items
+        });
+      }
+    }
+
+    const enriched = students.map((s) => {
+      const key = String(s._id);
+      return {
+        ...s,
+        receiptCount: countByStudent.get(key) || 0,
+        lastReceipt: latestByStudent.get(key) || null
+      };
+    });
+
+    res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to fetch student fee accounts', error: err.message });
+  }
+});
+
+router.get('/students/:id', async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid student fee ID' });
+    }
+    const [studentFee, receipts] = await Promise.all([
+      StudentFee.findById(req.params.id),
+      FeeReceipt.find({ studentFeeId: req.params.id }).sort({ paymentDate: -1, createdAt: -1 })
+    ]);
+    if (!studentFee) return res.status(404).json({ message: 'Student fee record not found' });
+    res.json({ studentFee, receipts });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/students', async (req, res) => {
+  try {
+    const {
+      rollNumber,
+      admissionId = null,
+      coursePlanId = null,
+      studentName,
+      fatherName = '',
+      motherName = '',
+      phone,
+      email = '',
+      address = '',
+      courseName,
+      shortCode = '',
+      session = '2026-2027',
+      batchTiming = '',
+      admissionDate,
+      durationMonths,
+      admissionFeeTotal,
+      admissionFeeDiscount = 0,
+      bookFeeTotal,
+      bookFeeDiscount = 0,
+      monthlyFeeAmount,
+      remarks = '',
+      initialPayment = null
+    } = req.body;
+
+    if (!studentName || !phone || !courseName) {
+      return res.status(400).json({ message: 'Student name, phone, and course are required' });
+    }
+
+    const finalRoll = (rollNumber && rollNumber.trim())
+      ? rollNumber.trim().toUpperCase()
+      : await generateFeeRollNumber();
+
+    const months = Math.max(1, Number(durationMonths) || 3);
+    const admFeeAmt = Math.max(0, Number(admissionFeeTotal) || 0);
+    const admDisc = Math.min(admFeeAmt, Math.max(0, Number(admissionFeeDiscount) || 0));
+    const bkFeeAmt = Math.max(0, Number(bookFeeTotal) || 0);
+    const bkDisc = Math.min(bkFeeAmt, Math.max(0, Number(bookFeeDiscount) || 0));
+    const monFeeAmt = Math.max(0, Number(monthlyFeeAmount) || 0);
+    const admDateObj = admissionDate ? new Date(admissionDate) : new Date();
+
+    const monthlyInstallments = buildMonthlyInstallments(admDateObj, months, monFeeAmt, 1, 0);
+
+    const studentFee = new StudentFee({
+      rollNumber: finalRoll,
+      admissionId: admissionId || null,
+      coursePlanId: coursePlanId || null,
+      studentName: studentName.trim(),
+      fatherName: fatherName.trim(),
+      motherName: motherName.trim(),
+      phone: phone.trim(),
+      email: email.trim(),
+      address: address.trim(),
+      courseName: courseName.trim(),
+      shortCode: shortCode.trim() || deriveShortCode(courseName),
+      session: session.trim() || '2026-2027',
+      batchTiming: batchTiming.trim(),
+      admissionDate: admDateObj,
+      durationMonths: months,
+      admissionFee: {
+        total: admFeeAmt,
+        paid: 0,
+        discount: admDisc
+      },
+      bookFee: {
+        total: bkFeeAmt,
+        paid: 0,
+        discount: bkDisc,
+        booksIssued: false
+      },
+      monthlyFeeAmount: monFeeAmt,
+      monthlyInstallments,
+      remarks
+    });
+
+    await studentFee.save();
+
+    let createdReceipt = null;
+    if (initialPayment && Array.isArray(initialPayment.items) && initialPayment.items.length > 0) {
+      const result = await applyPaymentAndCreateReceipt(studentFee, initialPayment);
+      createdReceipt = result.receipt;
+    }
+
+    res.status(201).json({ studentFee, receipt: createdReceipt });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(400).json({ message: 'Roll number already exists in Fee Management' });
+    }
+    res.status(err.status || 400).json({ message: err.message });
+  }
+});
+
+router.put('/students/:id', async (req, res) => {
+  try {
+    const studentFee = await StudentFee.findById(req.params.id);
+    if (!studentFee) return res.status(404).json({ message: 'Student fee record not found' });
+
+    const {
+      studentName,
+      fatherName,
+      motherName,
+      phone,
+      email,
+      address,
+      batchTiming,
+      session,
+      remarks,
+      admissionFeeTotal,
+      admissionFeeDiscount,
+      bookFeeTotal,
+      bookFeeDiscount,
+      monthlyFeeAmount,
+      durationMonths
+    } = req.body;
+
+    if (studentName !== undefined) studentFee.studentName = studentName.trim();
+    if (fatherName !== undefined) studentFee.fatherName = fatherName.trim();
+    if (motherName !== undefined) studentFee.motherName = motherName.trim();
+    if (phone !== undefined) studentFee.phone = phone.trim();
+    if (email !== undefined) studentFee.email = email.trim();
+    if (address !== undefined) studentFee.address = address.trim();
+    if (batchTiming !== undefined) studentFee.batchTiming = batchTiming.trim();
+    if (session !== undefined) studentFee.session = session.trim();
+    if (remarks !== undefined) studentFee.remarks = remarks;
+
+    if (admissionFeeTotal !== undefined) {
+      const val = Math.max(0, Number(admissionFeeTotal) || 0);
+      if (val < studentFee.admissionFee.paid) {
+        return res.status(400).json({ message: 'Admission fee total cannot be less than already paid amount' });
+      }
+      studentFee.admissionFee.total = val;
+    }
+    if (admissionFeeDiscount !== undefined) {
+      const d = Math.max(0, Number(admissionFeeDiscount) || 0);
+      if (d + studentFee.admissionFee.paid > studentFee.admissionFee.total) {
+        return res.status(400).json({ message: 'Admission fee discount + paid cannot exceed total admission fee' });
+      }
+      studentFee.admissionFee.discount = d;
+    }
+
+    if (bookFeeTotal !== undefined) {
+      const val = Math.max(0, Number(bookFeeTotal) || 0);
+      if (val < studentFee.bookFee.paid) {
+        return res.status(400).json({ message: 'Book fee total cannot be less than already paid amount' });
+      }
+      studentFee.bookFee.total = val;
+    }
+    if (bookFeeDiscount !== undefined) {
+      const d = Math.max(0, Number(bookFeeDiscount) || 0);
+      if (d + studentFee.bookFee.paid > studentFee.bookFee.total) {
+        return res.status(400).json({ message: 'Book fee discount + paid cannot exceed total book fee' });
+      }
+      studentFee.bookFee.discount = d;
+    }
+
+    if (monthlyFeeAmount !== undefined) {
+      const newMonAmt = Math.max(0, Number(monthlyFeeAmount) || 0);
+      studentFee.monthlyFeeAmount = newMonAmt;
+      studentFee.monthlyInstallments.forEach((inst) => {
+        if (inst.paidAmount === 0 && inst.discount === 0) {
+          inst.dueAmount = newMonAmt;
+        }
+      });
+    }
+
+    if (durationMonths !== undefined) {
+      const targetMonths = Math.max(1, Number(durationMonths) || 1);
+      const currentMonths = studentFee.monthlyInstallments.length;
+      if (targetMonths > currentMonths) {
+        const extra = buildMonthlyInstallments(
+          studentFee.admissionDate,
+          targetMonths - currentMonths,
+          studentFee.monthlyFeeAmount,
+          currentMonths + 1,
+          currentMonths
+        );
+        studentFee.monthlyInstallments.push(...extra);
+      } else if (targetMonths < currentMonths) {
+        const toRemove = studentFee.monthlyInstallments.slice(targetMonths);
+        const hasPaid = toRemove.some((m) => (m.paidAmount || 0) > 0);
+        if (hasPaid) {
+          return res.status(400).json({
+            message: 'Cannot reduce duration: trailing months already have recorded payments. Cancel those receipts first.'
+          });
+        }
+        studentFee.monthlyInstallments = studentFee.monthlyInstallments.slice(0, targetMonths);
+      }
+      studentFee.durationMonths = studentFee.monthlyInstallments.length;
+    }
+
+    await studentFee.save();
+    res.json(studentFee);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+router.delete('/students/:id', async (req, res) => {
+  try {
+    const studentFee = await StudentFee.findById(req.params.id);
+    if (!studentFee) return res.status(404).json({ message: 'Student fee account not found' });
+    await FeeReceipt.deleteMany({ studentFeeId: studentFee._id });
+    await studentFee.deleteOne();
+    res.json({ message: 'Student fee account and its receipts deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Toggle book issue status
+router.patch('/students/:id/books', async (req, res) => {
+  try {
+    const studentFee = await StudentFee.findById(req.params.id);
+    if (!studentFee) return res.status(404).json({ message: 'Student fee record not found' });
+
+    const { booksIssued, booksNote } = req.body;
+    if (booksIssued !== undefined) {
+      studentFee.bookFee.booksIssued = Boolean(booksIssued);
+      studentFee.bookFee.booksIssuedDate = booksIssued ? new Date() : null;
+    }
+    if (booksNote !== undefined) {
+      studentFee.bookFee.booksNote = String(booksNote);
+    }
+
+    await studentFee.save();
+    res.json(studentFee);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+// Add an extra month installment
+router.post('/students/:id/add-month', async (req, res) => {
+  try {
+    const studentFee = await StudentFee.findById(req.params.id);
+    if (!studentFee) return res.status(404).json({ message: 'Student fee record not found' });
+
+    const currentLen = studentFee.monthlyInstallments.length;
+    const dueAmt = req.body.dueAmount !== undefined ? Math.max(0, Number(req.body.dueAmount) || 0) : studentFee.monthlyFeeAmount;
+    const [newMonth] = buildMonthlyInstallments(
+      studentFee.admissionDate,
+      1,
+      dueAmt,
+      currentLen + 1,
+      currentLen
+    );
+    if (req.body.monthLabel) newMonth.monthLabel = req.body.monthLabel;
+
+    studentFee.monthlyInstallments.push(newMonth);
+    studentFee.durationMonths = studentFee.monthlyInstallments.length;
+    await studentFee.save();
+    res.json(studentFee);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+// =========================================================
+// 5. COLLECT FEE & GENERATE RECEIPT
+// =========================================================
+router.post('/students/:id/collect', async (req, res) => {
+  try {
+    const studentFee = await StudentFee.findById(req.params.id);
+    if (!studentFee) return res.status(404).json({ message: 'Student fee account not found' });
+
+    const result = await applyPaymentAndCreateReceipt(studentFee, req.body);
+    res.status(201).json(result);
+  } catch (err) {
+    console.error('Collect fee error:', err);
+    res.status(err.status || 400).json({ message: err.message || 'Failed to collect fee' });
+  }
+});
+
+// =========================================================
+// 6. RECEIPTS LIST, DETAIL & CANCEL
+// =========================================================
+router.get('/receipts', async (req, res) => {
+  try {
+    const { search = '', paymentMode = '', status = '', studentFeeId = '', from = '', to = '' } = req.query;
+    const query = {};
+    if (paymentMode && paymentMode !== 'All') query.paymentMode = paymentMode;
+    if (status && status !== 'All') query.status = status;
+    if (studentFeeId) query.studentFeeId = studentFeeId;
+
+    if (from || to) {
+      query.paymentDate = {};
+      if (from) query.paymentDate.$gte = new Date(from);
+      if (to) {
+        const end = new Date(to);
+        end.setHours(23, 59, 59, 999);
+        query.paymentDate.$lte = end;
+      }
+    }
+
+    if (search && search.trim()) {
+      const rx = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      query.$or = [
+        { receiptNumber: rx },
+        { studentName: rx },
+        { rollNumber: rx },
+        { phone: rx },
+        { courseName: rx },
+        { transactionRef: rx },
+        { collectedBy: rx }
+      ];
+    }
+
+    const receipts = await FeeReceipt.find(query).sort({ paymentDate: -1, createdAt: -1 });
+    res.json(receipts);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to fetch receipts', error: err.message });
+  }
+});
+
+router.get('/receipts/:id', async (req, res) => {
+  try {
+    const receipt = await FeeReceipt.findById(req.params.id);
+    if (!receipt) return res.status(404).json({ message: 'Receipt not found' });
+    const studentFee = await StudentFee.findById(receipt.studentFeeId);
+    res.json({ receipt, studentFee });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/receipts/:id/cancel', async (req, res) => {
+  try {
+    const receipt = await FeeReceipt.findById(req.params.id);
+    if (!receipt) return res.status(404).json({ message: 'Receipt not found' });
+    if (receipt.status === 'cancelled') {
+      return res.status(400).json({ message: 'Receipt is already cancelled' });
+    }
+
+    receipt.status = 'cancelled';
+    receipt.cancelledAt = new Date();
+    receipt.cancelReason = (req.body && req.body.reason) ? String(req.body.reason).trim() : 'Cancelled by Admin';
+    await receipt.save();
+
+    const studentFee = await StudentFee.findById(receipt.studentFeeId);
+    if (studentFee) {
+      for (const item of receipt.items) {
+        const amt = Math.max(0, Number(item.amount) || 0);
+        const disc = Math.max(0, Number(item.discount) || 0);
+
+        if (item.category === 'admission') {
+          studentFee.admissionFee.paid = Math.max(0, studentFee.admissionFee.paid - amt);
+          studentFee.admissionFee.discount = Math.max(0, studentFee.admissionFee.discount - disc);
+          if (studentFee.admissionFee.paid === 0) studentFee.admissionFee.paidDate = null;
+        } else if (item.category === 'book') {
+          studentFee.bookFee.paid = Math.max(0, studentFee.bookFee.paid - amt);
+          studentFee.bookFee.discount = Math.max(0, studentFee.bookFee.discount - disc);
+          if (studentFee.bookFee.paid === 0) studentFee.bookFee.paidDate = null;
+        } else if (item.category === 'monthly') {
+          const inst = (studentFee.monthlyInstallments || []).find((m) => m.monthIndex === item.monthIndex);
+          if (inst) {
+            inst.paidAmount = Math.max(0, inst.paidAmount - amt);
+            inst.discount = Math.max(0, inst.discount - disc);
+            if (inst.paidAmount === 0) inst.paidDate = null;
+          }
+        }
+      }
+      await studentFee.save();
+    }
+
+    res.json({ receipt, studentFee });
+  } catch (err) {
+    console.error('Cancel receipt error:', err);
+    res.status(500).json({ message: 'Failed to cancel receipt', error: err.message });
+  }
+});
+
+module.exports = router;

@@ -67,6 +67,7 @@ const scheduleRoutes = require('./routes/scheduleRoutes');
 const franchiseRoutes = require('./routes/franchiseRoutes');
 const studentRoutes = require('./routes/studentRoutes');
 const paymentRoutes = require('./routes/paymentRoutes');
+const feeRoutes = require('./routes/feeRoutes');
 
 app.use('/api/admissions', admissionRoutes);
 app.use('/api', uploadRoutes);
@@ -88,6 +89,7 @@ app.use('/api/schedule', scheduleRoutes);
 app.use('/api/franchise', franchiseRoutes);
 app.use('/api/students', studentRoutes);
 app.use('/api/payment', paymentRoutes);
+app.use('/api/fees', feeRoutes);
 
 // Ensure uploads directory exists and serve it statically
 const uploadsDir = path.join(__dirname, 'uploads');

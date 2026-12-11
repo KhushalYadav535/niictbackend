@@ -41,6 +41,22 @@ const courseSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  admissionFee: {
+    type: Number,
+    default: 0
+  },
+  bookFee: {
+    type: Number,
+    default: 0
+  },
+  monthlyFee: {
+    type: Number,
+    default: 0
+  },
+  durationMonths: {
+    type: Number,
+    default: 0
+  },
   originalPrice: {
     type: String
   },
