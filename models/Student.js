@@ -1,5 +1,11 @@
 const mongoose = require('mongoose');
 
+const studentSubjectSchema = new mongoose.Schema({
+  name: { type: String, required: true },
+  max: { type: Number, default: 100 },
+  obt: { type: Number, default: 0 }
+}, { _id: false });
+
 const studentSchema = new mongoose.Schema({
   studentName: { type: String, required: true },
   session: { type: String, required: true },
@@ -17,13 +23,36 @@ const studentSchema = new mongoose.Schema({
   profilePhoto: { type: String },
   marksheetCertificate: { type: String },
   aadharCard: { type: String },
-  status: { 
-    type: String, 
-    enum: ['pending', 'paid'], 
-    default: 'pending' 
+  status: {
+    type: String,
+    enum: ['pending', 'paid'],
+    default: 'pending'
   },
   franchiseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Franchise' },
-  studentId: { type: String, unique: true }
+  studentId: { type: String, unique: true },
+
+  // Marks, Typing & Results
+  marks: { type: Number, default: null },
+  totalMarks: { type: Number, default: 100 },
+  grade: { type: String, default: '' },
+  resultStatus: {
+    type: String,
+    enum: ['pending', 'generated'],
+    default: 'pending'
+  },
+  semester: { type: String, default: '' },
+  subjects: { type: [studentSubjectSchema], default: [] },
+  typingSpeedEng: { type: Number, default: null },
+  typingSpeedHin: { type: Number, default: null },
+  issueDate: { type: Date },
+  examDetails: {
+    examFor: { type: String, default: 'NIICT' },
+    examDate: { type: String, default: '' },
+    startTime: { type: String, default: '' },
+    endTime: { type: String, default: '' },
+    reportingTime: { type: String, default: '' },
+    gateCloseTime: { type: String, default: '' }
+  }
 }, {
   timestamps: true
 });

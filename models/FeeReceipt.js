@@ -34,6 +34,26 @@ const feeReceiptSchema = new mongoose.Schema({
     index: true
   },
   invoiceNumber: { type: String, default: '', trim: true },
+  invoiceAllocations: {
+    type: [
+      new mongoose.Schema({
+        invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'FeeInvoice', required: true },
+        invoiceNumber: { type: String, default: '', trim: true },
+        amount: { type: Number, default: 0, min: 0 },
+        discount: { type: Number, default: 0, min: 0 },
+        itemDiscounts: {
+          type: [
+            new mongoose.Schema({
+              itemIndex: { type: Number, required: true },
+              discount: { type: Number, default: 0, min: 0 }
+            }, { _id: false })
+          ],
+          default: []
+        }
+      }, { _id: false })
+    ],
+    default: []
+  },
   rollNumber: { type: String, required: true },
   studentName: { type: String, required: true },
   fatherName: { type: String, default: '' },

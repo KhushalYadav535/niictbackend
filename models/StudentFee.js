@@ -131,6 +131,12 @@ const studentFeeSchema = new mongoose.Schema({
     enum: ['unpaid', 'partial', 'paid'],
     default: 'unpaid'
   },
+  billingStatus: {
+    type: String,
+    enum: ['active', 'completed', 'dropped', 'paused'],
+    default: 'active',
+    index: true
+  },
   dateOfBirth: { type: Date, default: null },
   religion: { type: String, default: '', trim: true },
   sex: { type: String, default: '', trim: true },
