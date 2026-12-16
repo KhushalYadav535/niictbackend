@@ -61,16 +61,47 @@ router.post('/', async (req, res) => {
   }
 });
 
-// Update admission status
-router.patch('/:id', async (req, res) => {
+// Update admission (status or full details)
+async function updateAdmissionHandler(req, res) {
   try {
     const admission = await Admission.findById(req.params.id);
     if (!admission) {
       return res.status(404).json({ message: 'Admission not found' });
     }
 
-    if (req.body.status) {
-      admission.status = req.body.status;
+    const editableStringFields = [
+      'name',
+      'fathersName',
+      'mothersName',
+      'email',
+      'phone',
+      'course',
+      'religion',
+      'sex',
+      'aadhaarNumber',
+      'centerName',
+      'admissionMonth',
+      'address',
+      'education',
+      'status',
+      'image'
+    ];
+    for (const key of editableStringFields) {
+      if (req.body[key] !== undefined) {
+        admission[key] =
+          key === 'status' && typeof req.body[key] === 'string'
+            ? req.body[key].trim().toLowerCase()
+            : req.body[key];
+      }
+    }
+    if (req.body.admissionFee !== undefined) {
+      admission.admissionFee = Math.max(0, Number(req.body.admissionFee) || 0);
+    }
+    if (req.body.dateOfBirth !== undefined) {
+      admission.dateOfBirth = req.body.dateOfBirth;
+    }
+    if (req.body.dateOfAdmission !== undefined) {
+      admission.dateOfAdmission = req.body.dateOfAdmission;
     }
 
     const updatedAdmission = await admission.save();
@@ -78,7 +109,10 @@ router.patch('/:id', async (req, res) => {
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
-});
+}
+
+router.patch('/:id', updateAdmissionHandler);
+router.put('/:id', updateAdmissionHandler);
 
 // Delete admission
 router.delete('/:id', async (req, res) => {

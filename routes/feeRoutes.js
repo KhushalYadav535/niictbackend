@@ -1164,6 +1164,271 @@ router.get('/receipts/:id', async (req, res) => {
   }
 });
 
+async function rollbackReceiptEffects(receipt) {
+  const studentFee = await StudentFee.findById(receipt.studentFeeId);
+  if (studentFee) {
+    for (const item of receipt.items || []) {
+      const amt = Math.max(0, Number(item.amount) || 0);
+      const disc = Math.max(0, Number(item.discount) || 0);
+
+      if (item.category === 'admission') {
+        studentFee.admissionFee.paid = Math.max(0, studentFee.admissionFee.paid - amt);
+        studentFee.admissionFee.discount = Math.max(0, studentFee.admissionFee.discount - disc);
+        if (studentFee.admissionFee.paid === 0) studentFee.admissionFee.paidDate = null;
+      } else if (item.category === 'book') {
+        studentFee.bookFee.paid = Math.max(0, studentFee.bookFee.paid - amt);
+        studentFee.bookFee.discount = Math.max(0, studentFee.bookFee.discount - disc);
+        if (studentFee.bookFee.paid === 0) studentFee.bookFee.paidDate = null;
+      } else if (item.category === 'monthly') {
+        const inst = (studentFee.monthlyInstallments || []).find(
+          (m) =>
+            (item.monthIndex && m.monthIndex === item.monthIndex) ||
+            (item.monthLabel && (m.monthLabel || '').toLowerCase() === item.monthLabel.toLowerCase())
+        );
+        if (inst) {
+          inst.paidAmount = Math.max(0, inst.paidAmount - amt);
+          inst.discount = Math.max(0, inst.discount - disc);
+          if (inst.paidAmount === 0) inst.paidDate = null;
+        }
+      }
+    }
+    await studentFee.save();
+  }
+
+  const allocList = Array.isArray(receipt.invoiceAllocations) ? receipt.invoiceAllocations : [];
+  const linkedIdSet = new Set(allocList.map((a) => String(a.invoiceId)).filter(Boolean));
+  if (receipt.invoiceId) linkedIdSet.add(String(receipt.invoiceId));
+  const orQuery = [{ 'payments.receiptId': receipt._id }];
+  if (linkedIdSet.size > 0) {
+    orQuery.push({ _id: { $in: Array.from(linkedIdSet) } });
+  }
+  const linkedInvoices = await FeeInvoice.find({ $or: orQuery, status: { $ne: 'cancelled' } });
+  for (const inv of linkedInvoices) {
+    inv.payments = (inv.payments || []).filter((p) => String(p.receiptId) !== String(receipt._id));
+    const alloc = allocList.find((a) => String(a.invoiceId) === String(inv._id));
+    if (alloc && Array.isArray(alloc.itemDiscounts)) {
+      for (const d of alloc.itemDiscounts) {
+        const it = inv.items[d.itemIndex];
+        if (it) it.discount = Math.max(0, (Number(it.discount) || 0) - (Number(d.discount) || 0));
+      }
+    }
+    await inv.save();
+  }
+
+  return { studentFee, linkedInvoices };
+}
+
+async function applyReceiptItemsToStudentFee(studentFee, items = [], validPayDate = new Date()) {
+  if (!studentFee) return;
+  for (const item of items) {
+    const amt = Math.max(0, Number(item.amount) || 0);
+    const disc = Math.max(0, Number(item.discount) || 0);
+    if (item.category === 'admission') {
+      studentFee.admissionFee.paid += amt;
+      studentFee.admissionFee.discount += disc;
+      const settled = studentFee.admissionFee.paid + studentFee.admissionFee.discount;
+      if (settled > studentFee.admissionFee.total) studentFee.admissionFee.total = settled;
+      studentFee.admissionFee.paidDate = validPayDate;
+    } else if (item.category === 'book') {
+      studentFee.bookFee.paid += amt;
+      studentFee.bookFee.discount += disc;
+      const settled = studentFee.bookFee.paid + studentFee.bookFee.discount;
+      if (settled > studentFee.bookFee.total) studentFee.bookFee.total = settled;
+      studentFee.bookFee.paidDate = validPayDate;
+    } else if (item.category === 'monthly') {
+      let inst = (studentFee.monthlyInstallments || []).find(
+        (m) =>
+          (item.monthIndex && m.monthIndex === item.monthIndex) ||
+          (item.monthLabel && (m.monthLabel || '').toLowerCase() === item.monthLabel.toLowerCase())
+      );
+      if (!inst && item.monthLabel) {
+        const nextIdx = (studentFee.monthlyInstallments || []).reduce((mx, m) => Math.max(mx, m.monthIndex || 0), 0) + 1;
+        studentFee.monthlyInstallments.push({
+          monthIndex: item.monthIndex || nextIdx,
+          monthLabel: item.monthLabel,
+          dueDate: validPayDate,
+          dueAmount: amt + disc,
+          paidAmount: 0,
+          discount: 0,
+          status: 'unpaid',
+          paidDate: null
+        });
+        inst = studentFee.monthlyInstallments[studentFee.monthlyInstallments.length - 1];
+        studentFee.durationMonths = studentFee.monthlyInstallments.length;
+      }
+      if (inst) {
+        inst.paidAmount += amt;
+        inst.discount += disc;
+        if (inst.paidAmount + inst.discount > inst.dueAmount) {
+          inst.dueAmount = inst.paidAmount + inst.discount;
+        }
+        inst.paidDate = validPayDate;
+      }
+    }
+  }
+  await studentFee.save();
+}
+
+router.post('/receipts', async (req, res) => {
+  try {
+    const result = await quickCollectFeeReceipt(req.body);
+    res.status(201).json(result);
+  } catch (err) {
+    console.error('Create receipt error:', err);
+    res.status(err.status || 400).json({ message: err.message || 'Failed to create receipt' });
+  }
+});
+
+router.put('/receipts/:id', async (req, res) => {
+  try {
+    const receipt = await FeeReceipt.findById(req.params.id);
+    if (!receipt) return res.status(404).json({ message: 'Receipt not found' });
+
+    const {
+      paymentMode,
+      transactionRef,
+      paymentDate,
+      collectedBy,
+      remarks,
+      items,
+      amount,
+      discount,
+      label,
+      category,
+      monthLabel
+    } = req.body || {};
+
+    const validPayDate = paymentDate && !isNaN(new Date(paymentDate).getTime())
+      ? new Date(paymentDate)
+      : (receipt.paymentDate || new Date());
+
+    const wantsFinancialEdit =
+      amount !== undefined ||
+      discount !== undefined ||
+      Array.isArray(items) ||
+      label !== undefined ||
+      category !== undefined ||
+      monthLabel !== undefined;
+
+    let studentFee = await StudentFee.findById(receipt.studentFeeId);
+
+    if (wantsFinancialEdit) {
+      if (receipt.status === 'cancelled') {
+        return res.status(400).json({ message: 'Cancelled receipt amount/items cannot be edited' });
+      }
+      if (Array.isArray(receipt.invoiceAllocations) && receipt.invoiceAllocations.length > 1) {
+        return res.status(400).json({
+          message: 'Multi-invoice consolidated receipt amount cannot be edited directly. Delete/cancel and re-collect.'
+        });
+      }
+
+      let nextItems = [];
+      if (Array.isArray(items) && items.length > 0) {
+        nextItems = items.map((it) => ({
+          category: ['admission', 'book', 'monthly', 'exam', 'lab', 'certificate', 'other'].includes(it.category)
+            ? it.category
+            : 'other',
+          label: String(it.label || 'Fee Payment').trim(),
+          monthIndex: it.monthIndex ?? null,
+          monthLabel: String(it.monthLabel || '').trim(),
+          amount: Math.max(0, Number(it.amount) || 0),
+          discount: Math.max(0, Number(it.discount) || 0)
+        }));
+      } else {
+        const first = (receipt.items && receipt.items[0]) || { category: 'other', label: 'Fee Payment', monthLabel: '' };
+        const nextCat = ['admission', 'book', 'monthly', 'exam', 'lab', 'certificate', 'other'].includes(category)
+          ? category
+          : first.category;
+        const nextAmt = amount !== undefined ? Math.max(0, Number(amount) || 0) : Number(receipt.totalAmount) || 0;
+        const nextDisc = discount !== undefined ? Math.max(0, Number(discount) || 0) : Number(receipt.discount) || 0;
+        const nextMonth = monthLabel !== undefined ? String(monthLabel).trim() : (first.monthLabel || '');
+        const nextLabel = label !== undefined ? String(label).trim() : first.label;
+        nextItems = [
+          {
+            category: nextCat,
+            label: nextLabel || 'Fee Payment',
+            monthIndex: nextCat === first.category && nextMonth === (first.monthLabel || '') ? (first.monthIndex ?? null) : null,
+            monthLabel: nextMonth,
+            amount: nextAmt,
+            discount: nextDisc
+          }
+        ];
+      }
+
+      const nextTotal = nextItems.reduce((s, it) => s + Math.max(0, Number(it.amount) || 0), 0);
+      const nextDiscTotal = nextItems.reduce((s, it) => s + Math.max(0, Number(it.discount) || 0), 0);
+      if (nextTotal <= 0) {
+        return res.status(400).json({ message: 'Receipt total amount must be greater than ₹0' });
+      }
+
+      const { linkedInvoices } = await rollbackReceiptEffects(receipt);
+      studentFee = await StudentFee.findById(receipt.studentFeeId);
+      await applyReceiptItemsToStudentFee(studentFee, nextItems, validPayDate);
+
+      receipt.items = nextItems;
+      receipt.discount = nextDiscTotal;
+      receipt.totalAmount = nextTotal;
+      receipt.subtotal = nextTotal + nextDiscTotal;
+      if (studentFee) {
+        receipt.totalPaidTillDate = studentFee.totalPaid || nextTotal;
+      }
+
+      const targetInv = linkedInvoices[0] || (receipt.invoiceId ? await FeeInvoice.findById(receipt.invoiceId) : null);
+      if (targetInv && targetInv.status !== 'cancelled') {
+        const currentPaid = targetInv.paidAmount || 0;
+        const neededTotal = currentPaid + nextTotal + nextDiscTotal;
+        if (neededTotal > targetInv.totalAmount && targetInv.items && targetInv.items.length > 0) {
+          targetInv.items[0].amount += neededTotal - targetInv.totalAmount;
+        }
+        targetInv.payments.push({
+          receiptId: receipt._id,
+          receiptNumber: receipt.receiptNumber,
+          amount: nextTotal,
+          paymentMode: paymentMode || receipt.paymentMode || 'Cash',
+          transactionRef: transactionRef !== undefined ? String(transactionRef).trim() : receipt.transactionRef,
+          paymentDate: validPayDate,
+          collectedBy: collectedBy !== undefined ? (String(collectedBy).trim() || 'Admin Office') : receipt.collectedBy,
+          remarks: remarks !== undefined ? String(remarks).trim() : receipt.remarks
+        });
+        await targetInv.save();
+        receipt.balanceAfterPayment = Math.max(0, targetInv.balanceAmount || 0);
+      } else if (studentFee) {
+        receipt.balanceAfterPayment = Math.max(0, studentFee.pendingAmount || 0);
+      }
+    }
+
+    if (paymentMode !== undefined) receipt.paymentMode = paymentMode;
+    if (transactionRef !== undefined) receipt.transactionRef = String(transactionRef).trim();
+    if (paymentDate !== undefined) receipt.paymentDate = validPayDate;
+    if (collectedBy !== undefined) receipt.collectedBy = String(collectedBy).trim() || 'Admin Office';
+    if (remarks !== undefined) receipt.remarks = String(remarks).trim();
+    await receipt.save();
+
+    if (!wantsFinancialEdit) {
+      const linkedInvs = await FeeInvoice.find({ 'payments.receiptId': receipt._id });
+      for (const inv of linkedInvs) {
+        let touched = false;
+        for (const p of inv.payments || []) {
+          if (String(p.receiptId) === String(receipt._id)) {
+            p.paymentMode = receipt.paymentMode;
+            p.transactionRef = receipt.transactionRef;
+            p.paymentDate = receipt.paymentDate;
+            p.collectedBy = receipt.collectedBy;
+            p.remarks = receipt.remarks;
+            touched = true;
+          }
+        }
+        if (touched) await inv.save();
+      }
+    }
+
+    res.json({ receipt, studentFee });
+  } catch (err) {
+    console.error('Update receipt error:', err);
+    res.status(err.status || 400).json({ message: err.message || 'Failed to update receipt' });
+  }
+});
+
 router.post('/receipts/:id/cancel', async (req, res) => {
   try {
     const receipt = await FeeReceipt.findById(req.params.id);
@@ -1177,61 +1442,51 @@ router.post('/receipts/:id/cancel', async (req, res) => {
     receipt.cancelReason = (req.body && req.body.reason) ? String(req.body.reason).trim() : 'Cancelled by Admin';
     await receipt.save();
 
-    const studentFee = await StudentFee.findById(receipt.studentFeeId);
-    if (studentFee) {
-      for (const item of receipt.items) {
-        const amt = Math.max(0, Number(item.amount) || 0);
-        const disc = Math.max(0, Number(item.discount) || 0);
-
-        if (item.category === 'admission') {
-          studentFee.admissionFee.paid = Math.max(0, studentFee.admissionFee.paid - amt);
-          studentFee.admissionFee.discount = Math.max(0, studentFee.admissionFee.discount - disc);
-          if (studentFee.admissionFee.paid === 0) studentFee.admissionFee.paidDate = null;
-        } else if (item.category === 'book') {
-          studentFee.bookFee.paid = Math.max(0, studentFee.bookFee.paid - amt);
-          studentFee.bookFee.discount = Math.max(0, studentFee.bookFee.discount - disc);
-          if (studentFee.bookFee.paid === 0) studentFee.bookFee.paidDate = null;
-        } else if (item.category === 'monthly') {
-          const inst = (studentFee.monthlyInstallments || []).find(
-            (m) =>
-              (item.monthIndex && m.monthIndex === item.monthIndex) ||
-              (item.monthLabel && (m.monthLabel || '').toLowerCase() === item.monthLabel.toLowerCase())
-          );
-          if (inst) {
-            inst.paidAmount = Math.max(0, inst.paidAmount - amt);
-            inst.discount = Math.max(0, inst.discount - disc);
-            if (inst.paidAmount === 0) inst.paidDate = null;
-          }
-        }
-      }
-      await studentFee.save();
-    }
-
-    // Rollback all linked FeeInvoices (supports both single-invoice & multi-invoice consolidated receipts)
-    const allocList = Array.isArray(receipt.invoiceAllocations) ? receipt.invoiceAllocations : [];
-    const linkedIdSet = new Set(allocList.map((a) => String(a.invoiceId)).filter(Boolean));
-    if (receipt.invoiceId) linkedIdSet.add(String(receipt.invoiceId));
-    const orQuery = [{ 'payments.receiptId': receipt._id }];
-    if (linkedIdSet.size > 0) {
-      orQuery.push({ _id: { $in: Array.from(linkedIdSet) } });
-    }
-    const linkedInvoices = await FeeInvoice.find({ $or: orQuery, status: { $ne: 'cancelled' } });
-    for (const inv of linkedInvoices) {
-      inv.payments = (inv.payments || []).filter((p) => String(p.receiptId) !== String(receipt._id));
-      const alloc = allocList.find((a) => String(a.invoiceId) === String(inv._id));
-      if (alloc && Array.isArray(alloc.itemDiscounts)) {
-        for (const d of alloc.itemDiscounts) {
-          const it = inv.items[d.itemIndex];
-          if (it) it.discount = Math.max(0, (Number(it.discount) || 0) - (Number(d.discount) || 0));
-        }
-      }
-      await inv.save();
-    }
-
+    const { studentFee } = await rollbackReceiptEffects(receipt);
     res.json({ receipt, studentFee });
   } catch (err) {
     console.error('Cancel receipt error:', err);
     res.status(500).json({ message: 'Failed to cancel receipt', error: err.message });
+  }
+});
+
+router.post('/receipts/bulk-delete', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((id) => mongoose.Types.ObjectId.isValid(id)) : [];
+    if (ids.length === 0) return res.status(400).json({ message: 'Select at least one receipt to delete' });
+
+    const receipts = await FeeReceipt.find({ _id: { $in: ids } });
+    for (const receipt of receipts) {
+      if (receipt.status === 'active') {
+        await rollbackReceiptEffects(receipt);
+      }
+      await receipt.deleteOne();
+    }
+    res.json({ message: `${receipts.length} receipt(s) deleted permanently`, deletedCount: receipts.length });
+  } catch (err) {
+    console.error('Bulk delete receipts error:', err);
+    res.status(500).json({ message: 'Failed to delete receipts', error: err.message });
+  }
+});
+
+router.delete('/receipts/:id', async (req, res) => {
+  try {
+    const receipt = await FeeReceipt.findById(req.params.id);
+    if (!receipt) return res.status(404).json({ message: 'Receipt not found' });
+
+    let studentFee = null;
+    if (receipt.status === 'active') {
+      const rolled = await rollbackReceiptEffects(receipt);
+      studentFee = rolled.studentFee;
+    } else {
+      studentFee = await StudentFee.findById(receipt.studentFeeId);
+    }
+
+    await receipt.deleteOne();
+    res.json({ message: 'Receipt deleted permanently', deletedId: req.params.id, studentFee });
+  } catch (err) {
+    console.error('Delete receipt error:', err);
+    res.status(500).json({ message: 'Failed to delete receipt', error: err.message });
   }
 });
 
@@ -1791,6 +2046,57 @@ router.post('/invoices/:id/cancel', async (req, res) => {
   }
 });
 
+async function deleteInvoiceAndLinkedEffects(invoice) {
+  const receiptIdSet = new Set(
+    (invoice.payments || []).map((p) => p.receiptId).filter(Boolean).map(String)
+  );
+  const linkedReceipts = await FeeReceipt.find({
+    $or: [
+      { _id: { $in: Array.from(receiptIdSet) } },
+      { invoiceId: invoice._id },
+      { 'invoiceAllocations.invoiceId': invoice._id }
+    ]
+  });
+
+  for (const rcp of linkedReceipts) {
+    if (rcp.status === 'active') {
+      await rollbackReceiptEffects(rcp);
+    }
+    await rcp.deleteOne();
+  }
+
+  await invoice.deleteOne();
+}
+
+router.post('/invoices/bulk-delete', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((id) => mongoose.Types.ObjectId.isValid(id)) : [];
+    if (ids.length === 0) return res.status(400).json({ message: 'Select at least one invoice to delete' });
+
+    const invoices = await FeeInvoice.find({ _id: { $in: ids } });
+    for (const inv of invoices) {
+      await deleteInvoiceAndLinkedEffects(inv);
+    }
+    res.json({ message: `${invoices.length} invoice(s) deleted permanently`, deletedCount: invoices.length });
+  } catch (err) {
+    console.error('Bulk delete invoices error:', err);
+    res.status(500).json({ message: 'Failed to delete invoices', error: err.message });
+  }
+});
+
+router.delete('/invoices/:id', async (req, res) => {
+  try {
+    const invoice = await FeeInvoice.findById(req.params.id);
+    if (!invoice) return res.status(404).json({ message: 'Invoice not found' });
+
+    await deleteInvoiceAndLinkedEffects(invoice);
+    res.json({ message: 'Invoice deleted permanently', deletedId: req.params.id });
+  } catch (err) {
+    console.error('Delete invoice error:', err);
+    res.status(500).json({ message: 'Failed to delete invoice', error: err.message });
+  }
+});
+
 router.post('/invoices/batch-generate', async (req, res) => {
   try {
     const {
@@ -2010,169 +2316,61 @@ router.post('/students/:id/collect-combined', async (req, res) => {
 });
 
 // Quick Fee Ledger Collect (Existing Student: Search -> Month -> Amount -> Collected By -> Auto-sync Invoice, StudentFee & Receipt)
-router.post('/ledger/quick-collect', async (req, res) => {
-  try {
-    const {
-      studentFeeId,
-      monthLabel = '',
-      category = 'monthly',
-      customLabel = '',
-      amount,
-      treatAsFullPayment = false,
-      paymentMode = 'Cash',
-      transactionRef = '',
-      paymentDate,
-      collectedBy = 'Admin Office',
-      remarks = ''
-    } = req.body || {};
+async function quickCollectFeeReceipt(payload = {}) {
+  const {
+    studentFeeId,
+    monthLabel = '',
+    category = 'monthly',
+    customLabel = '',
+    amount,
+    treatAsFullPayment = false,
+    paymentMode = 'Cash',
+    transactionRef = '',
+    paymentDate,
+    collectedBy = 'Admin Office',
+    remarks = ''
+  } = payload;
 
-    if (!studentFeeId || !mongoose.Types.ObjectId.isValid(studentFeeId)) {
-      return res.status(400).json({ message: 'Please select a valid existing student' });
-    }
+  if (!studentFeeId || !mongoose.Types.ObjectId.isValid(studentFeeId)) {
+    throw { status: 400, message: 'Please select a valid existing student' };
+  }
 
-    const studentFee = await StudentFee.findById(studentFeeId);
-    if (!studentFee) {
-      return res.status(404).json({ message: 'Student fee record not found' });
-    }
+  const studentFee = await StudentFee.findById(studentFeeId);
+  if (!studentFee) {
+    throw { status: 404, message: 'Student fee record not found' };
+  }
 
-    const payAmt = Math.max(0, Number(amount) || 0);
-    if (payAmt <= 0) {
-      return res.status(400).json({ message: 'Fee amount must be greater than ₹0' });
-    }
+  const payAmt = Math.max(0, Number(amount) || 0);
+  if (payAmt <= 0) {
+    throw { status: 400, message: 'Fee amount must be greater than ₹0' };
+  }
 
-    const collectorName = String(collectedBy || '').trim() || 'Admin Office';
-    const targetInfo = parseMonthYear(monthLabel) || getCurrentMonthInfo();
-    const finalMonth = targetInfo.label;
+  const collectorName = String(collectedBy || '').trim() || 'Admin Office';
+  const targetInfo = parseMonthYear(monthLabel) || getCurrentMonthInfo();
+  const finalMonth = targetInfo.label;
 
-    const payDateObj = paymentDate ? new Date(paymentDate) : new Date();
-    const validPayDate = isNaN(payDateObj.getTime()) ? new Date() : payDateObj;
+  const payDateObj = paymentDate ? new Date(paymentDate) : new Date();
+  const validPayDate = isNaN(payDateObj.getTime()) ? new Date() : payDateObj;
 
-    const openInvoices = await FeeInvoice.find({
-      studentFeeId: studentFee._id,
-      status: { $ne: 'cancelled' },
-      balanceAmount: { $gt: 0 }
-    }).sort({ dueDate: 1, createdAt: 1 });
+  const openInvoices = await FeeInvoice.find({
+    studentFeeId: studentFee._id,
+    status: { $ne: 'cancelled' },
+    balanceAmount: { $gt: 0 }
+  }).sort({ dueDate: 1, createdAt: 1 });
 
-    const totalOpenBalance = openInvoices.reduce((sum, inv) => sum + (Number(inv.balanceAmount) || 0), 0);
-    const matchingInv = openInvoices.find((inv) => {
-      const mInfo = parseMonthYear(inv.billingMonth, inv.dueDate);
-      if (mInfo && mInfo.key === targetInfo.key) return true;
-      return (inv.items || []).some((it) => {
-        const itInfo = parseMonthYear(it.monthLabel);
-        return itInfo && itInfo.key === targetInfo.key;
-      });
+  const totalOpenBalance = openInvoices.reduce((sum, inv) => sum + (Number(inv.balanceAmount) || 0), 0);
+  const matchingInv = openInvoices.find((inv) => {
+    const mInfo = parseMonthYear(inv.billingMonth, inv.dueDate);
+    if (mInfo && mInfo.key === targetInfo.key) return true;
+    return (inv.items || []).some((it) => {
+      const itInfo = parseMonthYear(it.monthLabel);
+      return itInfo && itInfo.key === targetInfo.key;
     });
+  });
 
-    // Case 1: Selected month already has an open invoice and payAmt fits inside it
-    if (matchingInv && payAmt <= matchingInv.balanceAmount) {
-      const result = await applyInvoicePayment({
-        invoice: matchingInv,
-        amount: payAmt,
-        paymentMode,
-        transactionRef,
-        paymentDate: validPayDate,
-        collectedBy: collectorName,
-        remarks: remarks || `Fee Ledger (${finalMonth})`,
-        markBooksIssued: true
-      });
-      return res.status(201).json(result);
-    }
-
-    // Case 2: Multiple pending invoices exist (e.g. old arrears + current month) and payAmt covers multiple
-    if (openInvoices.length > 0 && payAmt <= totalOpenBalance && (!matchingInv || payAmt > matchingInv.balanceAmount)) {
-      const result = await collectCombinedStudentDues({
-        studentFee,
-        amount: payAmt,
-        discount: 0,
-        upToMonth: finalMonth,
-        includeFuture: true,
-        paymentMode,
-        transactionRef,
-        paymentDate: validPayDate,
-        collectedBy: collectorName,
-        remarks: remarks || `Fee Ledger Collection (${finalMonth})`,
-        markBooksIssued: true
-      });
-      return res.status(201).json(result);
-    }
-
-    // Case 3: Matching invoice exists but payAmt exceeds its current balance (adjust invoice upward & pay)
-    if (matchingInv && payAmt > matchingInv.balanceAmount) {
-      const extra = payAmt - matchingInv.balanceAmount;
-      if (matchingInv.paidAmount === 0 && matchingInv.items.length === 1) {
-        matchingInv.items[0].amount = Math.max(matchingInv.items[0].amount, payAmt + (matchingInv.items[0].discount || 0));
-      } else {
-        matchingInv.items.push({
-          category: category || 'other',
-          label: customLabel || `Additional Fee - ${finalMonth}`,
-          monthLabel: finalMonth,
-          amount: extra,
-          discount: 0
-        });
-      }
-      await matchingInv.save();
-      const result = await applyInvoicePayment({
-        invoice: matchingInv,
-        amount: payAmt,
-        paymentMode,
-        transactionRef,
-        paymentDate: validPayDate,
-        collectedBy: collectorName,
-        remarks: remarks || `Fee Ledger (${finalMonth})`,
-        markBooksIssued: true
-      });
-      return res.status(201).json(result);
-    }
-
-    // Case 4: No open invoice exists for this month yet -> create clean FeeInvoice & collect immediately
-    const safeCat = ['admission', 'book', 'monthly', 'exam', 'lab', 'certificate', 'other'].includes(category)
-      ? category
-      : 'monthly';
-    const defaultLabelMap = {
-      monthly: `Monthly Tuition Fee - ${finalMonth}`,
-      admission: 'Admission Fee',
-      book: 'Book & Study Kit Fee',
-      exam: `Examination Fee - ${finalMonth}`,
-      lab: `Lab / Practical Fee - ${finalMonth}`,
-      certificate: 'Certificate Fee',
-      other: 'Other Fee'
-    };
-    const itemLabel = (customLabel || '').trim() || defaultLabelMap[safeCat] || `Fee - ${finalMonth}`;
-    const expectedMonthly = Number(studentFee.monthlyFeeAmount) || 0;
-    const billedAmt =
-      safeCat === 'monthly' && !treatAsFullPayment && expectedMonthly > payAmt
-        ? expectedMonthly
-        : payAmt;
-
-    const invoiceNumber = await generateInvoiceNumber();
-    const invoice = await FeeInvoice.create({
-      invoiceNumber,
-      studentFeeId: studentFee._id,
-      rollNumber: studentFee.rollNumber,
-      studentName: studentFee.studentName,
-      fatherName: studentFee.fatherName || '',
-      phone: studentFee.phone || '',
-      courseName: studentFee.courseName,
-      shortCode: studentFee.shortCode || '',
-      batchTiming: studentFee.batchTiming || '',
-      session: studentFee.session || '2026-2027',
-      billingMonth: finalMonth,
-      dueDate: validPayDate,
-      items: [
-        {
-          category: safeCat,
-          label: itemLabel,
-          monthLabel: finalMonth,
-          amount: billedAmt,
-          discount: 0
-        }
-      ],
-      notes: (remarks || `Fee Ledger Entry (${finalMonth})`).trim(),
-      payments: []
-    });
-
-    const result = await applyInvoicePayment({
-      invoice,
+  if (matchingInv && payAmt <= matchingInv.balanceAmount) {
+    return applyInvoicePayment({
+      invoice: matchingInv,
       amount: payAmt,
       paymentMode,
       transactionRef,
@@ -2181,7 +2379,111 @@ router.post('/ledger/quick-collect', async (req, res) => {
       remarks: remarks || `Fee Ledger (${finalMonth})`,
       markBooksIssued: true
     });
+  }
 
+  if (openInvoices.length > 0 && payAmt <= totalOpenBalance && (!matchingInv || payAmt > matchingInv.balanceAmount)) {
+    return collectCombinedStudentDues({
+      studentFee,
+      amount: payAmt,
+      discount: 0,
+      upToMonth: finalMonth,
+      includeFuture: true,
+      paymentMode,
+      transactionRef,
+      paymentDate: validPayDate,
+      collectedBy: collectorName,
+      remarks: remarks || `Fee Ledger Collection (${finalMonth})`,
+      markBooksIssued: true
+    });
+  }
+
+  if (matchingInv && payAmt > matchingInv.balanceAmount) {
+    const extra = payAmt - matchingInv.balanceAmount;
+    if (matchingInv.paidAmount === 0 && matchingInv.items.length === 1) {
+      matchingInv.items[0].amount = Math.max(matchingInv.items[0].amount, payAmt + (matchingInv.items[0].discount || 0));
+    } else {
+      matchingInv.items.push({
+        category: category || 'other',
+        label: customLabel || `Additional Fee - ${finalMonth}`,
+        monthLabel: finalMonth,
+        amount: extra,
+        discount: 0
+      });
+    }
+    await matchingInv.save();
+    return applyInvoicePayment({
+      invoice: matchingInv,
+      amount: payAmt,
+      paymentMode,
+      transactionRef,
+      paymentDate: validPayDate,
+      collectedBy: collectorName,
+      remarks: remarks || `Fee Ledger (${finalMonth})`,
+      markBooksIssued: true
+    });
+  }
+
+  const safeCat = ['admission', 'book', 'monthly', 'exam', 'lab', 'certificate', 'other'].includes(category)
+    ? category
+    : 'monthly';
+  const defaultLabelMap = {
+    monthly: `Monthly Tuition Fee - ${finalMonth}`,
+    admission: 'Admission Fee',
+    book: 'Book & Study Kit Fee',
+    exam: `Examination Fee - ${finalMonth}`,
+    lab: `Lab / Practical Fee - ${finalMonth}`,
+    certificate: 'Certificate Fee',
+    other: 'Other Fee'
+  };
+  const itemLabel = (customLabel || '').trim() || defaultLabelMap[safeCat] || `Fee - ${finalMonth}`;
+  const expectedMonthly = Number(studentFee.monthlyFeeAmount) || 0;
+  const billedAmt =
+    safeCat === 'monthly' && !treatAsFullPayment && expectedMonthly > payAmt
+      ? expectedMonthly
+      : payAmt;
+
+  const invoiceNumber = await generateInvoiceNumber();
+  const invoice = await FeeInvoice.create({
+    invoiceNumber,
+    studentFeeId: studentFee._id,
+    rollNumber: studentFee.rollNumber,
+    studentName: studentFee.studentName,
+    fatherName: studentFee.fatherName || '',
+    phone: studentFee.phone || '',
+    courseName: studentFee.courseName,
+    shortCode: studentFee.shortCode || '',
+    batchTiming: studentFee.batchTiming || '',
+    session: studentFee.session || '2026-2027',
+    billingMonth: finalMonth,
+    dueDate: validPayDate,
+    items: [
+      {
+        category: safeCat,
+        label: itemLabel,
+        monthLabel: finalMonth,
+        amount: billedAmt,
+        discount: 0
+      }
+    ],
+    notes: (remarks || `Fee Ledger Entry (${finalMonth})`).trim(),
+    payments: []
+  });
+
+  return applyInvoicePayment({
+    invoice,
+    amount: payAmt,
+    paymentMode,
+    transactionRef,
+    paymentDate: validPayDate,
+    collectedBy: collectorName,
+    remarks: remarks || `Fee Ledger (${finalMonth})`,
+    markBooksIssued: true
+  });
+}
+
+router.post('/ledger/quick-collect', async (req, res) => {
+  try {
+    const result = await quickCollectFeeReceipt(req.body);
     res.status(201).json(result);
   } catch (err) {
     console.error('Fee ledger quick collect error:', err);
