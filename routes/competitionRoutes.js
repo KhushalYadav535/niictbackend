@@ -117,7 +117,7 @@ const formatAppResponse = (doc) => {
   const obj = doc.toObject ? doc.toObject() : { ...doc };
   obj.isOverAge = isCandidateOverAge(obj.dateOfBirth, obj.createdAt);
   if (obj.isOverAge) {
-    obj.ageNotice = 'Contact to NIICT Computer Institute Office - NIICT Computer Institute Janghai';
+    obj.ageNotice = 'Contact to NIICT Computer Institute Janghai Office';
   }
   return obj;
 };

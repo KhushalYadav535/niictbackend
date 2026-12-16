@@ -254,7 +254,7 @@ router.get('/verify-marksheet', async (req, res) => {
         },
         allottedCenter: {
           isFranchise: false,
-          centerName: 'NIICT Computer Institute — Main Center (Head Office)',
+          centerName: 'NIICT Computer Institute Janghai — Main Center (Head Office)',
           centerCode: 'NIICT-HO-001',
           directorName: 'Controller of Examination, NIICT',
           location: 'Janghai, Jaunpur (U.P.)',
