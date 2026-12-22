@@ -790,6 +790,7 @@ router.post('/students', async (req, res) => {
       fatherName = '',
       motherName = '',
       phone,
+      parentPhone = '',
       email = '',
       address = '',
       courseName,
@@ -841,6 +842,7 @@ router.post('/students', async (req, res) => {
       fatherName: fatherName.trim(),
       motherName: motherName.trim(),
       phone: phone.trim(),
+      parentPhone: (parentPhone || '').trim(),
       email: email.trim(),
       address: address.trim(),
       courseName: courseName.trim(),
@@ -915,6 +917,7 @@ router.put('/students/:id', async (req, res) => {
       fatherName,
       motherName,
       phone,
+      parentPhone,
       email,
       address,
       batchTiming,
@@ -941,6 +944,7 @@ router.put('/students/:id', async (req, res) => {
     if (fatherName !== undefined) studentFee.fatherName = fatherName.trim();
     if (motherName !== undefined) studentFee.motherName = motherName.trim();
     if (phone !== undefined) studentFee.phone = phone.trim();
+    if (parentPhone !== undefined) studentFee.parentPhone = (parentPhone || '').trim();
     if (email !== undefined) studentFee.email = email.trim();
     if (address !== undefined) studentFee.address = address.trim();
     if (batchTiming !== undefined) studentFee.batchTiming = batchTiming.trim();
@@ -1792,6 +1796,7 @@ router.post('/invoices', async (req, res) => {
         fatherName = '',
         motherName = '',
         phone,
+        parentPhone = '',
         email = '',
         address = '',
         coursePlanId = null,
@@ -1805,7 +1810,7 @@ router.post('/invoices', async (req, res) => {
         sex = '',
         aadhaarNumber = '',
         education = '',
-        centerName = 'NIICT Janghai',
+        centerName = 'NIICT Computer Institute Janghai',
         photo = '',
         monthlyFeeAmount = 0,
         enquiryId = null
@@ -1840,6 +1845,7 @@ router.post('/invoices', async (req, res) => {
         fatherName: fatherName.trim(),
         motherName: motherName.trim(),
         phone: phone.trim(),
+        parentPhone: (parentPhone || '').trim(),
         email: email.trim(),
         address: address.trim(),
         courseName: courseName.trim(),
@@ -1852,7 +1858,7 @@ router.post('/invoices', async (req, res) => {
         sex: (sex || '').trim(),
         aadhaarNumber: (aadhaarNumber || '').trim(),
         education: (education || '').trim(),
-        centerName: (centerName || 'NIICT Janghai').trim(),
+        centerName: (centerName || 'NIICT Computer Institute Janghai').trim(),
         photo: photo || '',
         durationMonths: derivedDuration,
         admissionFee: { total: 0, paid: 0, discount: 0 },

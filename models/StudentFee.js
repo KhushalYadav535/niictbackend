@@ -53,6 +53,11 @@ const studentFeeSchema = new mongoose.Schema({
     required: true,
     trim: true
   },
+  parentPhone: {
+    type: String,
+    default: '',
+    trim: true
+  },
   email: {
     type: String,
     default: '',
@@ -142,7 +147,7 @@ const studentFeeSchema = new mongoose.Schema({
   sex: { type: String, default: '', trim: true },
   aadhaarNumber: { type: String, default: '', trim: true },
   education: { type: String, default: '', trim: true },
-  centerName: { type: String, default: 'NIICT Janghai', trim: true },
+  centerName: { type: String, default: 'NIICT Computer Institute Janghai', trim: true },
   photo: { type: String, default: '' },
   remarks: { type: String, default: '' }
 }, {

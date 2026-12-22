@@ -22,6 +22,10 @@ const admissionSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  parentPhone: {
+    type: String,
+    default: ''
+  },
   course: {
     type: String,
     required: true
@@ -40,7 +44,7 @@ const admissionSchema = new mongoose.Schema({
   },
   centerName: {
     type: String,
-    default: 'NIICT Janghai'
+    default: 'NIICT Computer Institute Janghai'
   },
   admissionFee: {
     type: Number,
