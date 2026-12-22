@@ -9,6 +9,8 @@ const FeeInvoice = require('../models/FeeInvoice');
 const Admission = require('../models/Admission');
 const Enquiry = require('../models/Enquiry');
 const Counter = require('../models/Counter');
+const ExamCandidate = require('../models/ExamCandidate');
+const { syncFeeStudentToExamCandidate } = require('../utils/examHelpers');
 const {
   MONTH_NAMES,
   parseMonthYear,
@@ -200,19 +202,25 @@ function buildMonthlyInstallments(admissionDateVal, durationMonths, monthlyFeeAm
 }
 
 async function generateFeeRollNumber() {
-  const counterId = 'fee_student_roll';
-  for (let i = 0; i < 15; i++) {
+  const counterId = 'fee_student_reg8';
+  const yr = String(new Date().getFullYear());
+  for (let i = 0; i < 30; i++) {
     const counter = await Counter.findOneAndUpdate(
       { _id: counterId },
       { $inc: { seq: 1 } },
       { new: true, upsert: true }
     );
-    const yr = String(new Date().getFullYear()).slice(-2);
-    const candidate = `NIICT-F${yr}-${String(counter.seq).padStart(4, '0')}`;
-    const exists = await StudentFee.findOne({ rollNumber: candidate });
-    if (!exists) return candidate;
+    const seqNum = counter.seq;
+    const candidate = seqNum <= 9999
+      ? `${yr}${String(seqNum).padStart(4, '0')}`
+      : String(20260000 + seqNum).slice(0, 8);
+    const [existsFee, existsExam] = await Promise.all([
+      StudentFee.findOne({ rollNumber: candidate }).lean(),
+      ExamCandidate.findOne({ $or: [{ registrationNumber: candidate }, { loginId: candidate }] }).lean()
+    ]);
+    if (!existsFee && !existsExam) return candidate;
   }
-  throw new Error('Could not generate unique student roll number');
+  throw new Error('Could not generate unique 8-digit registration number');
 }
 
 async function applyPaymentAndCreateReceipt(studentFee, payload) {
@@ -883,7 +891,12 @@ router.post('/students', async (req, res) => {
       createdReceipt = result.receipt;
     }
 
-    res.status(201).json({ studentFee, receipt: createdReceipt });
+    const examCandidate = await syncFeeStudentToExamCandidate(studentFee).catch((e) => {
+      console.error('Exam candidate sync warning:', e.message);
+      return null;
+    });
+
+    res.status(201).json({ studentFee, receipt: createdReceipt, examCandidate });
   } catch (err) {
     if (err.code === 11000) {
       return res.status(400).json({ message: 'Roll number already exists in Fee Management' });
@@ -923,6 +936,7 @@ router.put('/students/:id', async (req, res) => {
       billingStatus
     } = req.body;
 
+    const previousDob = studentFee.dateOfBirth;
     if (studentName !== undefined) studentFee.studentName = studentName.trim();
     if (fatherName !== undefined) studentFee.fatherName = fatherName.trim();
     if (motherName !== undefined) studentFee.motherName = motherName.trim();
@@ -1009,6 +1023,9 @@ router.put('/students/:id', async (req, res) => {
     }
 
     await studentFee.save();
+    await syncFeeStudentToExamCandidate(studentFee, previousDob).catch((e) => {
+      console.error('Exam candidate update sync warning:', e.message);
+    });
     res.json(studentFee);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -1039,10 +1056,16 @@ router.delete('/students/:id', async (req, res) => {
     if (!studentFee) return res.status(404).json({ message: 'Student fee account not found' });
     await Promise.all([
       FeeReceipt.deleteMany({ studentFeeId: studentFee._id }),
-      FeeInvoice.deleteMany({ studentFeeId: studentFee._id })
+      FeeInvoice.deleteMany({ studentFeeId: studentFee._id }),
+      ExamCandidate.deleteMany({
+        $or: [
+          { sourceType: 'fee', sourceId: String(studentFee._id) },
+          { registrationNumber: studentFee.rollNumber }
+        ]
+      })
     ]);
     await studentFee.deleteOne();
-    res.json({ message: 'Student fee account, invoices and receipts deleted' });
+    res.json({ message: 'Student fee account, invoices, receipts and exam credentials deleted' });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -1064,6 +1087,9 @@ router.patch('/students/:id/books', async (req, res) => {
     }
 
     await studentFee.save();
+    await syncFeeStudentToExamCandidate(studentFee, previousDob).catch((e) => {
+      console.error('Exam candidate update sync warning:', e.message);
+    });
     res.json(studentFee);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -1090,6 +1116,9 @@ router.post('/students/:id/add-month', async (req, res) => {
     studentFee.monthlyInstallments.push(newMonth);
     studentFee.durationMonths = studentFee.monthlyInstallments.length;
     await studentFee.save();
+    await syncFeeStudentToExamCandidate(studentFee, previousDob).catch((e) => {
+      console.error('Exam candidate update sync warning:', e.message);
+    });
     res.json(studentFee);
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -1833,6 +1862,9 @@ router.post('/invoices', async (req, res) => {
         billingStatus: 'active'
       });
       createdNewStudent = true;
+      await syncFeeStudentToExamCandidate(studentFee).catch((e) => {
+        console.error('Exam candidate invoice sync warning:', e.message);
+      });
       if (enquiryId && mongoose.Types.ObjectId.isValid(enquiryId)) {
         await Enquiry.findByIdAndUpdate(enquiryId, {
           $set: {
