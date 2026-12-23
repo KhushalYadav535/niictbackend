@@ -743,7 +743,9 @@ router.post('/candidates', async (req, res) => {
       phone = '',
       permissionGranted = false,
       sourceType = 'manual',
-      sourceId = ''
+      sourceId = '',
+      candidateType = 'niict',
+      instituteName = ''
     } = req.body || {};
 
     const cleanReg = sanitizeText(registrationNumber);
@@ -755,6 +757,10 @@ router.post('/candidates', async (req, res) => {
     const finalLoginId = sanitizeText(loginId) || cleanReg;
     const dobPass = formatDobPassword(dob);
     const finalPassword = sanitizeText(password) || dobPass || cleanReg;
+    const safeType = candidateType === 'external' ? 'external' : 'niict';
+    const safeInstitute =
+      sanitizeText(instituteName) ||
+      (safeType === 'external' ? 'Other Institute' : 'NIICT Computer Institute Janghai');
 
     const existing = await ExamCandidate.findOne({ loginId: new RegExp(`^${finalLoginId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
     if (existing) {
@@ -774,7 +780,9 @@ router.post('/candidates', async (req, res) => {
       phone: sanitizeText(phone),
       permissionGranted: Boolean(permissionGranted),
       sourceType,
-      sourceId
+      sourceId,
+      candidateType: safeType,
+      instituteName: safeInstitute
     });
 
     const populated = await ExamCandidate.findById(created._id).populate('examPaperId', 'title course durationMinutes totalQuestionsTarget isManagerApproved');
@@ -852,7 +860,9 @@ router.put('/candidates/:id', async (req, res) => {
       course,
       photo,
       phone,
-      permissionGranted
+      permissionGranted,
+      candidateType,
+      instituteName
     } = req.body || {};
 
     if (registrationNumber !== undefined) candidate.registrationNumber = sanitizeText(registrationNumber);
@@ -868,6 +878,12 @@ router.put('/candidates/:id', async (req, res) => {
     if (photo !== undefined) candidate.photo = photo || '';
     if (phone !== undefined) candidate.phone = sanitizeText(phone);
     if (permissionGranted !== undefined) candidate.permissionGranted = Boolean(permissionGranted);
+    if (candidateType !== undefined) candidate.candidateType = candidateType === 'external' ? 'external' : 'niict';
+    if (instituteName !== undefined) {
+      candidate.instituteName =
+        sanitizeText(instituteName) ||
+        (candidate.candidateType === 'external' ? 'Other Institute' : 'NIICT Computer Institute Janghai');
+    }
     if (examPaperId !== undefined) {
       candidate.examPaperId = examPaperId && mongoose.Types.ObjectId.isValid(examPaperId) ? examPaperId : null;
     }

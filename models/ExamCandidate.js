@@ -63,6 +63,17 @@ const examCandidateSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  candidateType: {
+    type: String,
+    enum: ['niict', 'external'],
+    default: 'niict',
+    index: true
+  },
+  instituteName: {
+    type: String,
+    default: 'NIICT Computer Institute Janghai',
+    trim: true
+  },
   // Center Manager MUST grant permission before student can start the exam
   permissionGranted: {
     type: Boolean,

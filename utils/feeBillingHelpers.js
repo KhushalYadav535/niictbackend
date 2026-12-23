@@ -743,27 +743,24 @@ async function generateMonthlyBillsForMonth({
       continue;
     }
 
-    const admMonthInfo = parseMonthYear(null, s.admissionDate);
-    if (admMonthInfo && admMonthInfo.key > targetInfo.key) {
+    const admMonthInfo = parseMonthYear(null, s.admissionDate) || targetInfo;
+    if (admMonthInfo.key > targetInfo.key) {
       skippedCount += 1;
       continue;
     }
 
     const sInvoices = invoicesByStudent.get(String(s._id)) || [];
     const coveredKeys = new Set();
-    let alreadyBilledThisMonth = false;
 
     for (const inv of sInvoices) {
       const mInfo = parseMonthYear(inv.billingMonth, inv.dueDate);
-      if (mInfo) {
-        if (mInfo.key === targetInfo.key) alreadyBilledThisMonth = true;
-        if ((inv.items || []).some((it) => it.category === 'monthly')) coveredKeys.add(mInfo.key);
+      if (mInfo && (inv.items || []).some((it) => it.category === 'monthly')) {
+        coveredKeys.add(mInfo.key);
       }
       for (const it of inv.items || []) {
         const itInfo = parseMonthYear(it.monthLabel);
-        if (itInfo) {
-          if (itInfo.key === targetInfo.key) alreadyBilledThisMonth = true;
-          if (it.category === 'monthly') coveredKeys.add(itInfo.key);
+        if (itInfo && it.category === 'monthly') {
+          coveredKeys.add(itInfo.key);
         }
       }
     }
@@ -774,54 +771,66 @@ async function generateMonthlyBillsForMonth({
       const isSettled = (inst.paidAmount || 0) > 0 || inst.status === 'paid';
       if (isSettled) {
         coveredKeys.add(instInfo.key);
-        if (instInfo.key === targetInfo.key) alreadyBilledThisMonth = true;
       }
     }
 
-    if (alreadyBilledThisMonth) {
+    const durMonths = Math.max(1, Number(s.durationMonths) || 1);
+    const totalMonthsSpan = Math.max(0, monthsBetween(new Date(admMonthInfo.year, admMonthInfo.monthIndex, 1), targetInfo));
+
+    // Build all pending/unbilled months from admission month up to targetInfo (within course duration unless overridden)
+    const monthsToBill = [];
+    for (let offset = 0; offset <= totalMonthsSpan; offset++) {
+      const mInfo = makeMonthInfo(admMonthInfo.year, admMonthInfo.monthIndex + offset);
+      if (mInfo.key > targetInfo.key) break;
+      if (!includeDurationCompleted && coveredKeys.size + monthsToBill.length >= durMonths) {
+        break;
+      }
+      if (!coveredKeys.has(mInfo.key)) {
+        monthsToBill.push(mInfo);
+      }
+    }
+
+    if (monthsToBill.length === 0) {
+      const elapsed = s.admissionDate ? monthsBetween(new Date(s.admissionDate), targetInfo) : 0;
+      if (durMonths > 1 && coveredKeys.size >= durMonths && elapsed >= durMonths && !includeDurationCompleted) {
+        durationCompletedCount += 1;
+      }
       skippedCount += 1;
       continue;
     }
 
-    const durMonths = Number(s.durationMonths) || 1;
-    const elapsed = s.admissionDate ? monthsBetween(new Date(s.admissionDate), targetInfo) : 0;
-    const isDurCompleted = durMonths > 1 && coveredKeys.size >= durMonths && elapsed >= durMonths;
-
-    if (isDurCompleted && !includeDurationCompleted) {
-      durationCompletedCount += 1;
-      skippedCount += 1;
-      continue;
+    for (const mInfo of monthsToBill) {
+      const mDueDate = buildMonthlyDueDate(mInfo, effectiveDueDay);
+      const invoiceNumber = await generateInvoiceNumber();
+      const inv = await FeeInvoice.create({
+        invoiceNumber,
+        studentFeeId: s._id,
+        rollNumber: s.rollNumber,
+        studentName: s.studentName,
+        fatherName: s.fatherName || '',
+        phone: s.phone || '',
+        courseName: s.courseName,
+        shortCode: s.shortCode || '',
+        batchTiming: s.batchTiming || '',
+        session: s.session || '2026-2027',
+        billingMonth: mInfo.label,
+        dueDate: mDueDate,
+        items: [
+          {
+            category: 'monthly',
+            label: `Monthly Tuition Fee - ${mInfo.label}`,
+            monthLabel: mInfo.label,
+            amount: monAmt,
+            discount: 0
+          }
+        ],
+        notes: isAutoTrigger
+          ? `Auto-generated Start-of-Month Fee (${mInfo.label})`
+          : `Monthly Due List Billing (${mInfo.label})`,
+        payments: []
+      });
+      createdInvoices.push(inv);
     }
-
-    const invoiceNumber = await generateInvoiceNumber();
-    const inv = await FeeInvoice.create({
-      invoiceNumber,
-      studentFeeId: s._id,
-      rollNumber: s.rollNumber,
-      studentName: s.studentName,
-      fatherName: s.fatherName || '',
-      phone: s.phone || '',
-      courseName: s.courseName,
-      shortCode: s.shortCode || '',
-      batchTiming: s.batchTiming || '',
-      session: s.session || '2026-2027',
-      billingMonth: targetInfo.label,
-      dueDate,
-      items: [
-        {
-          category: 'monthly',
-          label: `Monthly Tuition Fee - ${targetInfo.label}`,
-          monthLabel: targetInfo.label,
-          amount: monAmt,
-          discount: 0
-        }
-      ],
-      notes: isAutoTrigger
-        ? `Auto-generated Start-of-Month Fee (${targetInfo.label})`
-        : `Monthly Due List Billing (${targetInfo.label})`,
-      payments: []
-    });
-    createdInvoices.push(inv);
   }
 
   return {
