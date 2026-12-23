@@ -138,6 +138,24 @@ async function syncCoursesToFeePlans() {
         } catch (err) {
           if (err.code !== 11000) console.error('Course sync warning:', err.message);
         }
+      } else if (matched && course.title) {
+        const coursePrice = Number(String(course.price || '').replace(/[^0-9.]/g, '')) || 0;
+        const planTotal =
+          (Number(matched.admissionFee) || 0) +
+          (Number(matched.bookFee) || 0) +
+          (Number(matched.monthlyFee) || 0) * (Number(matched.durationMonths) || 0);
+        if (coursePrice > 0 && planTotal !== coursePrice) {
+          const breakdown = deriveBreakdownFromCourse(course);
+          await CourseFeePlan.findByIdAndUpdate(matched._id, {
+            $set: {
+              courseId: course._id,
+              durationMonths: breakdown.durationMonths,
+              admissionFee: breakdown.admissionFee,
+              bookFee: breakdown.bookFee,
+              monthlyFee: breakdown.monthlyFee
+            }
+          }).catch(() => {});
+        }
       }
     }
 
@@ -588,7 +606,12 @@ router.put('/courses/:id', async (req, res) => {
     const updated = await plan.save();
 
     if (updated.courseId) {
+      const total =
+        (Number(updated.admissionFee) || 0) +
+        (Number(updated.bookFee) || 0) +
+        (Number(updated.monthlyFee) || 0) * (Number(updated.durationMonths) || 1);
       await Course.findByIdAndUpdate(updated.courseId, {
+        price: String(total),
         admissionFee: updated.admissionFee,
         bookFee: updated.bookFee,
         monthlyFee: updated.monthlyFee,
