@@ -220,25 +220,30 @@ function buildMonthlyInstallments(admissionDateVal, durationMonths, monthlyFeeAm
 }
 
 async function generateFeeRollNumber() {
-  const counterId = 'fee_student_reg8';
-  const yr = String(new Date().getFullYear());
-  for (let i = 0; i < 30; i++) {
+  const counterId = 'fee_student_niict_roll';
+  for (let i = 0; i < 50; i++) {
     const counter = await Counter.findOneAndUpdate(
       { _id: counterId },
       { $inc: { seq: 1 } },
       { new: true, upsert: true }
     );
-    const seqNum = counter.seq;
-    const candidate = seqNum <= 9999
-      ? `${yr}${String(seqNum).padStart(4, '0')}`
-      : String(20260000 + seqNum).slice(0, 8);
+    let num = counter.seq;
+    if (num < 1301) {
+      const updated = await Counter.findOneAndUpdate(
+        { _id: counterId, seq: { $lt: 1301 } },
+        { $set: { seq: 1301 } },
+        { new: true }
+      );
+      num = updated ? updated.seq : 1301;
+    }
+    const candidate = `NIICT${num}`;
     const [existsFee, existsExam] = await Promise.all([
       StudentFee.findOne({ rollNumber: candidate }).lean(),
       ExamCandidate.findOne({ $or: [{ registrationNumber: candidate }, { loginId: candidate }] }).lean()
     ]);
     if (!existsFee && !existsExam) return candidate;
   }
-  throw new Error('Could not generate unique 8-digit registration number');
+  throw new Error('Could not generate unique NIICT roll number');
 }
 
 async function applyPaymentAndCreateReceipt(studentFee, payload) {
@@ -843,8 +848,9 @@ router.post('/students', async (req, res) => {
       return res.status(400).json({ message: 'Student name, phone, and course are required' });
     }
 
-    const finalRoll = (rollNumber && rollNumber.trim())
-      ? rollNumber.trim().toUpperCase()
+    const cleanedRoll = (rollNumber || '').trim().toUpperCase();
+    const finalRoll = cleanedRoll && cleanedRoll !== 'NIICT'
+      ? (/^\d+$/.test(cleanedRoll) ? `NIICT${cleanedRoll}` : cleanedRoll)
       : await generateFeeRollNumber();
 
     const months = Math.max(1, Number(durationMonths) || 3);
@@ -2381,6 +2387,7 @@ async function quickCollectFeeReceipt(payload = {}) {
   const {
     studentFeeId,
     monthLabel = '',
+    monthLabels = [],
     category = 'monthly',
     customLabel = '',
     amount,
@@ -2407,11 +2414,115 @@ async function quickCollectFeeReceipt(payload = {}) {
   }
 
   const collectorName = String(collectedBy || '').trim() || 'Admin Office';
-  const targetInfo = parseMonthYear(monthLabel) || getCurrentMonthInfo();
-  const finalMonth = targetInfo.label;
-
   const payDateObj = paymentDate ? new Date(paymentDate) : new Date();
   const validPayDate = isNaN(payDateObj.getTime()) ? new Date() : payDateObj;
+
+  // Multi-month collection (2 or more months together)
+  const parsedMultiMonths = Array.isArray(monthLabels)
+    ? monthLabels
+        .map((m) => parseMonthYear(m))
+        .filter(Boolean)
+        .filter((info, idx, arr) => arr.findIndex((x) => x.key === info.key) === idx)
+    : [];
+
+  if (parsedMultiMonths.length > 1) {
+    const openInvoices = await FeeInvoice.find({
+      studentFeeId: studentFee._id,
+      status: { $ne: 'cancelled' },
+      balanceAmount: { $gt: 0 }
+    }).sort({ dueDate: 1, createdAt: 1 });
+
+    const matchedInvs = [];
+    for (const mInfo of parsedMultiMonths) {
+      const inv = openInvoices.find((i) => {
+        const im = parseMonthYear(i.billingMonth, i.dueDate);
+        return im && im.key === mInfo.key;
+      });
+      if (inv) matchedInvs.push(inv);
+    }
+
+    const matchedTotal = matchedInvs.reduce((s, i) => s + (Number(i.balanceAmount) || 0), 0);
+    const monthsSummary = parsedMultiMonths.map((m) => m.label).join(', ');
+
+    if (matchedInvs.length === parsedMultiMonths.length && payAmt <= matchedTotal) {
+      return collectCombinedStudentDues({
+        studentFee,
+        amount: payAmt,
+        discount: 0,
+        upToMonth: parsedMultiMonths[parsedMultiMonths.length - 1].label,
+        includeFuture: true,
+        paymentMode,
+        transactionRef,
+        paymentDate: validPayDate,
+        collectedBy: collectorName,
+        remarks: remarks || `Multi-Month Fee (${monthsSummary})`,
+        markBooksIssued: true
+      });
+    }
+
+    // Cancel matched partial/unpaid single-month invoices to avoid double-billing when merging into consolidated invoice
+    for (const inv of matchedInvs) {
+      if ((Number(inv.paidAmount) || 0) === 0) {
+        inv.status = 'cancelled';
+        inv.notes = `${inv.notes ? `${inv.notes} | ` : ''}Merged into multi-month receipt (${monthsSummary})`;
+        await inv.save();
+      }
+    }
+
+    const defaultRate = Number(studentFee.monthlyFeeAmount) || Math.round(payAmt / parsedMultiMonths.length);
+    const items = parsedMultiMonths.map((mInfo) => {
+      const inv = matchedInvs.find((i) => {
+        const im = parseMonthYear(i.billingMonth, i.dueDate);
+        return im && im.key === mInfo.key;
+      });
+      const amt = inv ? Number(inv.balanceAmount) || defaultRate : defaultRate;
+      return {
+        category: 'monthly',
+        label: `Monthly Tuition Fee - ${mInfo.label}`,
+        monthLabel: mInfo.label,
+        amount: amt,
+        discount: 0
+      };
+    });
+
+    const itemsSum = items.reduce((s, it) => s + it.amount, 0);
+    if (itemsSum !== payAmt && items.length > 0 && (treatAsFullPayment || payAmt > itemsSum)) {
+      items[items.length - 1].amount = Math.max(0, items[items.length - 1].amount + (payAmt - itemsSum));
+    }
+
+    const invoiceNumber = await generateInvoiceNumber();
+    const invoice = await FeeInvoice.create({
+      invoiceNumber,
+      studentFeeId: studentFee._id,
+      rollNumber: studentFee.rollNumber,
+      studentName: studentFee.studentName,
+      fatherName: studentFee.fatherName || '',
+      phone: studentFee.phone || '',
+      courseName: studentFee.courseName,
+      shortCode: studentFee.shortCode || '',
+      batchTiming: studentFee.batchTiming || '',
+      session: studentFee.session || '2026-2027',
+      billingMonth: `${parsedMultiMonths[0].label} - ${parsedMultiMonths[parsedMultiMonths.length - 1].label}`,
+      dueDate: validPayDate,
+      items,
+      notes: (remarks || `Multi-Month Fee (${monthsSummary})`).trim(),
+      payments: []
+    });
+
+    return applyInvoicePayment({
+      invoice,
+      amount: payAmt,
+      paymentMode,
+      transactionRef,
+      paymentDate: validPayDate,
+      collectedBy: collectorName,
+      remarks: remarks || `Multi-Month Fee (${monthsSummary})`,
+      markBooksIssued: true
+    });
+  }
+
+  const targetInfo = parsedMultiMonths[0] || parseMonthYear(monthLabel) || getCurrentMonthInfo();
+  const finalMonth = targetInfo.label;
 
   const openInvoices = await FeeInvoice.find({
     studentFeeId: studentFee._id,
