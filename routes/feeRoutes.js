@@ -561,6 +561,7 @@ router.post('/courses', async (req, res) => {
       durationMonths,
       admissionFee,
       bookFee,
+      certificateFee = 0,
       monthlyFee,
       description = '',
       isActive = true
@@ -578,6 +579,7 @@ router.post('/courses', async (req, res) => {
       durationMonths: Math.max(1, Number(durationMonths) || 3),
       admissionFee: Math.max(0, Number(admissionFee) || 0),
       bookFee: Math.max(0, Number(bookFee) || 0),
+      certificateFee: Math.max(0, Number(certificateFee) || 0),
       monthlyFee: Math.max(0, Number(monthlyFee) || 0),
       description,
       isActive
@@ -597,10 +599,10 @@ router.put('/courses/:id', async (req, res) => {
     const plan = await CourseFeePlan.findById(req.params.id);
     if (!plan) return res.status(404).json({ message: 'Course fee plan not found' });
 
-    const fields = ['courseName', 'shortCode', 'category', 'durationMonths', 'admissionFee', 'bookFee', 'monthlyFee', 'description', 'isActive'];
+    const fields = ['courseName', 'shortCode', 'category', 'durationMonths', 'admissionFee', 'bookFee', 'certificateFee', 'monthlyFee', 'description', 'isActive'];
     fields.forEach((f) => {
       if (req.body[f] !== undefined) {
-        if (['durationMonths', 'admissionFee', 'bookFee', 'monthlyFee'].includes(f)) {
+        if (['durationMonths', 'admissionFee', 'bookFee', 'certificateFee', 'monthlyFee'].includes(f)) {
           plan[f] = Math.max(f === 'durationMonths' ? 1 : 0, Number(req.body[f]) || 0);
         } else {
           plan[f] = req.body[f];
@@ -614,6 +616,7 @@ router.put('/courses/:id', async (req, res) => {
       const total =
         (Number(updated.admissionFee) || 0) +
         (Number(updated.bookFee) || 0) +
+        (Number(updated.certificateFee) || 0) +
         (Number(updated.monthlyFee) || 0) * (Number(updated.durationMonths) || 1);
       await Course.findByIdAndUpdate(updated.courseId, {
         price: String(total),

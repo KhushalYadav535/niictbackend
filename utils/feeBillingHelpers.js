@@ -801,6 +801,12 @@ async function generateMonthlyBillsForMonth({
 
     for (const mInfo of monthsToBill) {
       const mDueDate = buildMonthlyDueDate(mInfo, effectiveDueDay);
+      const matchedInst = (s.monthlyInstallments || []).find((inst) => {
+        const instInfo = parseMonthYear(inst.monthLabel, inst.dueDate);
+        return instInfo && instInfo.key === mInfo.key;
+      });
+      const instAmt = matchedInst ? (Number(matchedInst.dueAmount) || monAmt) : monAmt;
+      const instDisc = matchedInst ? Math.min(instAmt, Math.max(0, Number(matchedInst.discount) || 0)) : 0;
       const invoiceNumber = await generateInvoiceNumber();
       const inv = await FeeInvoice.create({
         invoiceNumber,
@@ -820,8 +826,8 @@ async function generateMonthlyBillsForMonth({
             category: 'monthly',
             label: `Monthly Tuition Fee - ${mInfo.label}`,
             monthLabel: mInfo.label,
-            amount: monAmt,
-            discount: 0
+            amount: instAmt,
+            discount: instDisc
           }
         ],
         notes: isAutoTrigger

@@ -40,6 +40,11 @@ const courseFeePlanSchema = new mongoose.Schema({
     min: 0,
     default: 0
   },
+  certificateFee: {
+    type: Number,
+    min: 0,
+    default: 0
+  },
   monthlyFee: {
     type: Number,
     required: true,
@@ -64,6 +69,7 @@ courseFeePlanSchema.virtual('totalCourseFee').get(function () {
   return (
     (Number(this.admissionFee) || 0) +
     (Number(this.bookFee) || 0) +
+    (Number(this.certificateFee) || 0) +
     (Number(this.monthlyFee) || 0) * (Number(this.durationMonths) || 0)
   );
 });
