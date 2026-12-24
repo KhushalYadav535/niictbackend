@@ -838,6 +838,7 @@ router.post('/students', async (req, res) => {
       admissionFeeDiscount = 0,
       bookFeeTotal,
       bookFeeDiscount = 0,
+      totalDiscountAmount,
       monthlyFeeAmount,
       remarks = '',
       initialPayment = null,
@@ -903,6 +904,27 @@ router.post('/students', async (req, res) => {
       remarks
     });
 
+    if (totalDiscountAmount !== undefined) {
+      let remDisc = Math.max(0, Number(totalDiscountAmount) || 0);
+      const admAvail = Math.max(0, studentFee.admissionFee.total - studentFee.admissionFee.paid);
+      const admGive = Math.min(remDisc, admAvail);
+      studentFee.admissionFee.discount = admGive;
+      remDisc -= admGive;
+
+      const bkAvail = Math.max(0, studentFee.bookFee.total - studentFee.bookFee.paid);
+      const bkGive = Math.min(remDisc, bkAvail);
+      studentFee.bookFee.discount = bkGive;
+      remDisc -= bkGive;
+
+      for (const inst of studentFee.monthlyInstallments) {
+        if (remDisc <= 0) break;
+        const mAvail = Math.max(0, inst.dueAmount - inst.paidAmount);
+        const mGive = Math.min(remDisc, mAvail);
+        inst.discount = mGive;
+        remDisc -= mGive;
+      }
+    }
+
     await studentFee.save();
 
     if (enquiryId && mongoose.Types.ObjectId.isValid(enquiryId)) {
@@ -963,6 +985,7 @@ router.put('/students/:id', async (req, res) => {
       admissionFeeDiscount,
       bookFeeTotal,
       bookFeeDiscount,
+      totalDiscountAmount,
       monthlyFeeAmount,
       durationMonths,
       billingStatus
@@ -1053,6 +1076,26 @@ router.put('/students/:id', async (req, res) => {
         studentFee.monthlyInstallments = studentFee.monthlyInstallments.slice(0, targetMonths);
       }
       studentFee.durationMonths = studentFee.monthlyInstallments.length;
+    }
+
+    if (totalDiscountAmount !== undefined) {
+      let remDisc = Math.max(0, Number(totalDiscountAmount) || 0);
+      const admAvail = Math.max(0, studentFee.admissionFee.total - studentFee.admissionFee.paid);
+      const admGive = Math.min(remDisc, admAvail);
+      studentFee.admissionFee.discount = admGive;
+      remDisc -= admGive;
+
+      const bkAvail = Math.max(0, studentFee.bookFee.total - studentFee.bookFee.paid);
+      const bkGive = Math.min(remDisc, bkAvail);
+      studentFee.bookFee.discount = bkGive;
+      remDisc -= bkGive;
+
+      for (const inst of studentFee.monthlyInstallments) {
+        const mAvail = Math.max(0, inst.dueAmount - inst.paidAmount);
+        const mGive = Math.min(remDisc, mAvail);
+        inst.discount = mGive;
+        remDisc -= mGive;
+      }
     }
 
     await studentFee.save();
@@ -1841,6 +1884,9 @@ router.post('/invoices', async (req, res) => {
         education = '',
         centerName = 'NIICT Computer Institute Janghai',
         photo = '',
+        admissionFeeTotal,
+        bookFeeTotal,
+        totalDiscountAmount = 0,
         monthlyFeeAmount = 0,
         enquiryId = null
       } = newStudent;
@@ -1866,8 +1912,12 @@ router.post('/invoices', async (req, res) => {
         1,
         Number(newStudent.durationMonths) || matchedPlan?.durationMonths || 3
       );
+      const admTotal = admissionFeeTotal !== undefined ? Math.max(0, Number(admissionFeeTotal) || 0) : (matchedPlan?.admissionFee || 0);
+      const bkTotal = bookFeeTotal !== undefined ? Math.max(0, Number(bookFeeTotal) || 0) : (matchedPlan?.bookFee || 0);
+      const monAmt = Math.max(0, Number(monthlyFeeAmount) || matchedPlan?.monthlyFee || 0);
+      const monthlyInstallments = buildMonthlyInstallments(admDateObj, derivedDuration, monAmt, 1, 0);
 
-      studentFee = await StudentFee.create({
+      studentFee = new StudentFee({
         rollNumber: finalRoll,
         coursePlanId: coursePlanId || matchedPlan?._id || null,
         studentName: studentName.trim(),
@@ -1890,12 +1940,32 @@ router.post('/invoices', async (req, res) => {
         centerName: (centerName || 'NIICT Computer Institute Janghai').trim(),
         photo: photo || '',
         durationMonths: derivedDuration,
-        admissionFee: { total: 0, paid: 0, discount: 0 },
-        bookFee: { total: 0, paid: 0, discount: 0, booksIssued: false },
-        monthlyFeeAmount: Math.max(0, Number(monthlyFeeAmount) || matchedPlan?.monthlyFee || 0),
-        monthlyInstallments: [],
+        admissionFee: { total: admTotal, paid: 0, discount: 0 },
+        bookFee: { total: bkTotal, paid: 0, discount: 0, booksIssued: false },
+        monthlyFeeAmount: monAmt,
+        monthlyInstallments,
         billingStatus: 'active'
       });
+
+      let remDisc = Math.max(0, Number(totalDiscountAmount) || 0);
+      if (remDisc > 0) {
+        const admGive = Math.min(remDisc, studentFee.admissionFee.total);
+        studentFee.admissionFee.discount = admGive;
+        remDisc -= admGive;
+
+        const bkGive = Math.min(remDisc, studentFee.bookFee.total);
+        studentFee.bookFee.discount = bkGive;
+        remDisc -= bkGive;
+
+        for (const inst of studentFee.monthlyInstallments) {
+          if (remDisc <= 0) break;
+          const mGive = Math.min(remDisc, inst.dueAmount);
+          inst.discount = mGive;
+          remDisc -= mGive;
+        }
+      }
+
+      await studentFee.save();
       createdNewStudent = true;
       await syncFeeStudentToExamCandidate(studentFee).catch((e) => {
         console.error('Exam candidate invoice sync warning:', e.message);
@@ -2388,9 +2458,11 @@ async function quickCollectFeeReceipt(payload = {}) {
     studentFeeId,
     monthLabel = '',
     monthLabels = [],
+    monthBreakup = [],
     category = 'monthly',
     customLabel = '',
     amount,
+    discount = 0,
     treatAsFullPayment = false,
     paymentMode = 'Cash',
     transactionRef = '',
@@ -2409,6 +2481,7 @@ async function quickCollectFeeReceipt(payload = {}) {
   }
 
   const payAmt = Math.max(0, Number(amount) || 0);
+  const singleDiscount = Math.max(0, Number(discount) || 0);
   if (payAmt <= 0) {
     throw { status: 400, message: 'Fee amount must be greater than ₹0' };
   }
@@ -2417,9 +2490,27 @@ async function quickCollectFeeReceipt(payload = {}) {
   const payDateObj = paymentDate ? new Date(paymentDate) : new Date();
   const validPayDate = isNaN(payDateObj.getTime()) ? new Date() : payDateObj;
 
-  // Multi-month collection (2 or more months together)
-  const parsedMultiMonths = Array.isArray(monthLabels)
-    ? monthLabels
+  // Multi-month collection (2 or more months together, with optional per-month amount & discount)
+  const breakupMap = new Map();
+  if (Array.isArray(monthBreakup)) {
+    for (const entry of monthBreakup) {
+      const mInfo = parseMonthYear(entry?.monthLabel);
+      if (mInfo) {
+        breakupMap.set(mInfo.key, {
+          amount: Math.max(0, Number(entry?.amount) || 0),
+          discount: Math.max(0, Number(entry?.discount) || 0)
+        });
+      }
+    }
+  }
+
+  const rawMultiSource =
+    Array.isArray(monthBreakup) && monthBreakup.length > 0
+      ? monthBreakup.map((e) => e?.monthLabel)
+      : monthLabels;
+
+  const parsedMultiMonths = Array.isArray(rawMultiSource)
+    ? rawMultiSource
         .map((m) => parseMonthYear(m))
         .filter(Boolean)
         .filter((info, idx, arr) => arr.findIndex((x) => x.key === info.key) === idx)
@@ -2441,14 +2532,19 @@ async function quickCollectFeeReceipt(payload = {}) {
       if (inv) matchedInvs.push(inv);
     }
 
+    const totalMultiDiscount = parsedMultiMonths.reduce(
+      (s, mInfo) => s + (breakupMap.get(mInfo.key)?.discount || 0),
+      0
+    ) || singleDiscount;
+
     const matchedTotal = matchedInvs.reduce((s, i) => s + (Number(i.balanceAmount) || 0), 0);
     const monthsSummary = parsedMultiMonths.map((m) => m.label).join(', ');
 
-    if (matchedInvs.length === parsedMultiMonths.length && payAmt <= matchedTotal) {
+    if (matchedInvs.length === parsedMultiMonths.length && payAmt + totalMultiDiscount <= matchedTotal && breakupMap.size === 0) {
       return collectCombinedStudentDues({
         studentFee,
         amount: payAmt,
-        discount: 0,
+        discount: totalMultiDiscount,
         upToMonth: parsedMultiMonths[parsedMultiMonths.length - 1].label,
         includeFuture: true,
         paymentMode,
@@ -2460,7 +2556,7 @@ async function quickCollectFeeReceipt(payload = {}) {
       });
     }
 
-    // Cancel matched partial/unpaid single-month invoices to avoid double-billing when merging into consolidated invoice
+    // Cancel matched unpaid single-month invoices to avoid double-billing when merging into consolidated invoice
     for (const inv of matchedInvs) {
       if ((Number(inv.paidAmount) || 0) === 0) {
         inv.status = 'cancelled';
@@ -2475,19 +2571,23 @@ async function quickCollectFeeReceipt(payload = {}) {
         const im = parseMonthYear(i.billingMonth, i.dueDate);
         return im && im.key === mInfo.key;
       });
-      const amt = inv ? Number(inv.balanceAmount) || defaultRate : defaultRate;
+      const custom = breakupMap.get(mInfo.key);
+      const baseDue = inv ? Number(inv.balanceAmount) || defaultRate : defaultRate;
+      const itemPay = custom ? custom.amount : baseDue;
+      const itemDisc = custom ? custom.discount : 0;
+      const itemTotal = Math.max(baseDue, itemPay + itemDisc);
       return {
         category: 'monthly',
         label: `Monthly Tuition Fee - ${mInfo.label}`,
         monthLabel: mInfo.label,
-        amount: amt,
-        discount: 0
+        amount: itemTotal,
+        discount: itemDisc
       };
     });
 
-    const itemsSum = items.reduce((s, it) => s + it.amount, 0);
-    if (itemsSum !== payAmt && items.length > 0 && (treatAsFullPayment || payAmt > itemsSum)) {
-      items[items.length - 1].amount = Math.max(0, items[items.length - 1].amount + (payAmt - itemsSum));
+    const netItemsSum = items.reduce((s, it) => s + Math.max(0, it.amount - it.discount), 0);
+    if (netItemsSum !== payAmt && items.length > 0 && (treatAsFullPayment || payAmt > netItemsSum)) {
+      items[items.length - 1].amount = Math.max(0, items[items.length - 1].amount + (payAmt - netItemsSum));
     }
 
     const invoiceNumber = await generateInvoiceNumber();
@@ -2512,6 +2612,7 @@ async function quickCollectFeeReceipt(payload = {}) {
     return applyInvoicePayment({
       invoice,
       amount: payAmt,
+      discount: totalMultiDiscount,
       paymentMode,
       transactionRef,
       paymentDate: validPayDate,
@@ -2540,10 +2641,11 @@ async function quickCollectFeeReceipt(payload = {}) {
     });
   });
 
-  if (matchingInv && payAmt <= matchingInv.balanceAmount) {
+  if (matchingInv && payAmt + singleDiscount <= matchingInv.balanceAmount) {
     return applyInvoicePayment({
       invoice: matchingInv,
       amount: payAmt,
+      discount: singleDiscount,
       paymentMode,
       transactionRef,
       paymentDate: validPayDate,
@@ -2553,11 +2655,11 @@ async function quickCollectFeeReceipt(payload = {}) {
     });
   }
 
-  if (openInvoices.length > 0 && payAmt <= totalOpenBalance && (!matchingInv || payAmt > matchingInv.balanceAmount)) {
+  if (openInvoices.length > 0 && payAmt + singleDiscount <= totalOpenBalance && (!matchingInv || payAmt + singleDiscount > matchingInv.balanceAmount)) {
     return collectCombinedStudentDues({
       studentFee,
       amount: payAmt,
-      discount: 0,
+      discount: singleDiscount,
       upToMonth: finalMonth,
       includeFuture: true,
       paymentMode,
@@ -2610,9 +2712,9 @@ async function quickCollectFeeReceipt(payload = {}) {
   const itemLabel = (customLabel || '').trim() || defaultLabelMap[safeCat] || `Fee - ${finalMonth}`;
   const expectedMonthly = Number(studentFee.monthlyFeeAmount) || 0;
   const billedAmt =
-    safeCat === 'monthly' && !treatAsFullPayment && expectedMonthly > payAmt
+    safeCat === 'monthly' && !treatAsFullPayment && expectedMonthly > payAmt + singleDiscount
       ? expectedMonthly
-      : payAmt;
+      : payAmt + singleDiscount;
 
   const invoiceNumber = await generateInvoiceNumber();
   const invoice = await FeeInvoice.create({
@@ -2644,6 +2746,7 @@ async function quickCollectFeeReceipt(payload = {}) {
   return applyInvoicePayment({
     invoice,
     amount: payAmt,
+    discount: singleDiscount,
     paymentMode,
     transactionRef,
     paymentDate: validPayDate,
